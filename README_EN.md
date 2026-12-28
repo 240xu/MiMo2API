@@ -55,6 +55,8 @@ Convert **Xiaomi MiMo AI Studio** web chat into an **OpenAI-compatible API**, wi
 - **Multimodal** — omni models support image input (URL, base64), auto-completing the 3-step upload flow (genUploadInfo → PUT → resource/parse); all models support text file upload (.md / .txt etc.) via MiMo's native upload pipeline
 - **Deep Thinking** — Reasoning effort parameter support, automatic `<think>` tag separation in output
 - **Multi-Account Pool** — Admin panel for configuring multiple MiMo accounts, round-robin load balancing, automatic failover
+- **Offline Protocol Layer** — request/SSE/model catalog/account parsing fully offline with 32 offline tests; see [OFFLINE_PROTOCOL.md](OFFLINE_PROTOCOL.md)
+- **Browserless Auto-Registration Chain** — pure-HTTP MiVerify v2 + Geetest v2 solver, email OTP registration, and studio SSO harvest; see [PURE_PROTOCOL_CHAIN.md](PURE_PROTOCOL_CHAIN.md) (old snapshot kept at tag `v2.6.12`)
 - **Dynamic Model Discovery** — Real-time model list fetched from MiMo official API at startup, no manual maintenance
 - **Context Compression** — Auto-compress middle history into summary when conversation gets too long (preserves recent ~20K tokens), avoiding direct message dropping
 - **Credential Management** — Support for Cookie import and cURL import configuration methods

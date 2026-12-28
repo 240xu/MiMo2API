@@ -67,7 +67,8 @@ X-Sign、以及 httpx mock 的 MimoClient 聊天/流式/错误/扩展方法与�
 ## 备份
 \`/opt/MiMo2API/app/*.bak-offline-20261227\`、\`/opt/MiMo2API/main.py.bak-offline-20261227\`。
 
-## 范围说明
-MiMo2API 服务本身无浏览器/CDP 依赖；自动注册链（独立于本服务）仍使用浏览器 + GLM 验证码，
-不在本次 MiMo2API 离线协议化范围内。Claw WS 通道已协议化并做离线帧单测，当前 \`enableClaw\` 未启用，
-未做实时 WS 联调。
+## 范围说明（v2.6.13 更新）
+- MiMo2API 服务本身无浏览器/CDP 依赖；自动注册链自 v2.6.13 起也已纯协议化（无浏览器/CDP），
+  见 [PURE_PROTOCOL_CHAIN.md](PURE_PROTOCOL_CHAIN.md) 与 \`chain/\`。
+- 旧版快照 **v2.6.12**（本文件原始版本，自动注册链为浏览器 + GLM 方案）保留在 tag \`v2.6.12\`。
+- Claw WS 通道已协议化并做离线帧单测，当前 \`enableClaw\` 未启用，未做实时 WS 联调。

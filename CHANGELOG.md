@@ -2,6 +2,24 @@
 
 本文件记录 MiMo2API 的所有重要变更。
 
+## [v2.6.13] — 2026-12-28
+
+### 新增
+- **纯协议自动注册链（`chain/`）** — 彻底移除浏览器/CDP：MiVerify v2 事件加密、Geetest v2 fullpage/slide3 纯协议求解（图片解扰/缺口定位/拟人轨迹/w/validate）、邮箱 OTP 注册、`identity/authStart` 邮箱 OTP 登录与 studio SSO harvest、自动补号链编排
+
+### 文档
+- 新增 `PURE_PROTOCOL_CHAIN.md` 与 `chain/README.md`
+- 更新 `OFFLINE_PROTOCOL.md` 范围说明，以及 README / README_EN 文档入口
+
+### 版本
+- 旧版快照 **v2.6.12**（全链路离线协议化，自动注册链为浏览器 + GLM 方案）保留在 tag `v2.6.12`；本版为纯协议链上线版本
+
+## [v2.6.12] — 2026-12-27
+
+### 新增
+- **全链路离线协议化** — `app/mimo_protocol.py` 离线协议层（SSE/chat/fastchat/上传/TTS/ASR/账号解析/模型目录）、离线 fixtures 与 32 项离线测试
+- 本版本作为旧版快照保留于 tag `v2.6.12`
+
 ## [v2.6.11] — 2026-11-06
 
 ### 新增

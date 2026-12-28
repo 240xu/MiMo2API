@@ -58,6 +58,8 @@
 - **多模态支持** — omni 模型支持图片输入（URL、base64），自动完成三步上传流程（genUploadInfo → PUT → resource/parse）；所有模型支持文本文件上传（.md / .txt 等），同样走 MiMo 原生上传流程
 - **深度思考** — 支持 reasoning_effort 参数，自动分离 `<think>` 块输出
 - **多账号池** — 管理面板配置多个 MiMo 账号，轮询负载均衡，自动故障转移
+- **全链路离线协议化** — 上游请求/SSE/模型目录/账号解析离线化，32 项离线测试；见 [OFFLINE_PROTOCOL.md](OFFLINE_PROTOCOL.md)
+- **纯协议自动注册链（无浏览器）** — MiVerify v2 + Geetest v2 纯协议求解、邮箱 OTP 注册、studio SSO harvest 全 HTTP 链路；见 [PURE_PROTOCOL_CHAIN.md](PURE_PROTOCOL_CHAIN.md)（旧版快照保留在 tag `v2.6.12`）
 - **动态模型发现** — 读取 `modelConfigListNg`，按 chat/tts/asr 各自最新版本系列展示，无需手动维护
 - **上下文压缩** — 对话超长时自动压缩中间历史为摘要（保留最近 ~20K tokens），避免直接丢弃旧消息
 - **凭证管理** — 支持 Cookie 导入、cURL 导入两种配置方式
