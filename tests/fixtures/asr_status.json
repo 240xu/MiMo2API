@@ -1,0 +1,1 @@
+{"code":0,"msg":"成功","data":{"taskId":36238889,"conversationId":"63b7c7691d4348e68a89380dc3fd949a","msgId":"db4b6895ca2e47bc9bfc968e4dbb794d","text":"你好，这是离线协议测试。","status":"success","audit":{"inputAudit":{"status":"PROCESSING"},"outputAudit":{"status":"FINISHED","resultCode":true,"audioResult":"PASS"}}}}

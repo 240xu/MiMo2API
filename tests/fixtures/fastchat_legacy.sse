@@ -1,0 +1,12 @@
+data:{"type":"text","content":"webSearch"}
+
+data:{"type":"text","content":"hello "}
+
+data:{"type":"text","content":"world"}
+
+data:["ref-a","ref-b"]
+
+data:{"promptTokens":12,"completionTokens":3,"totalTokens":15}
+
+data:[DONE]
+

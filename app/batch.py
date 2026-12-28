@@ -1,4 +1,8 @@
+import json
+import uuid
+
 from .anthropic import error_response, convert_request
+
 _message_store: dict[str, dict] = {}
 _MAX_STORED_MESSAGES = 1000
 
@@ -29,6 +33,7 @@ def clear_messages() -> None:
 # ═══════════════════════════════════════════════════════════════════════════
 # Count Tokens（POST /v1/messages/count_tokens）
 # ═══════════════════════════════════════════════════════════════════════════
+
 
 def count_tokens(body: dict, encoder) -> dict:
     openai_body = convert_request(body)
@@ -111,12 +116,23 @@ def create_batch(requests_data: list, model: str = "deepseek-default") -> dict:
     now = _time.time()
     batch_id = f"batch_msg_{uuid.uuid4().hex[:24]}"
     batch = {
-        "id": batch_id, "type": "message_batch",
+        "id": batch_id,
+        "type": "message_batch",
         "processing_status": "in_progress",
-        "request_counts": {"processing": len(requests_data), "succeeded": 0, "errored": 0, "canceled": 0, "expired": 0},
-        "created_at": now, "expires_at": now + 86400 * 7,
-        "cancel_initiated_at": None, "ended_at": None,
-        "model": model, "results_url": None, "requests": requests_data,
+        "request_counts": {
+            "processing": len(requests_data),
+            "succeeded": 0,
+            "errored": 0,
+            "canceled": 0,
+            "expired": 0,
+        },
+        "created_at": now,
+        "expires_at": now + 86400 * 7,
+        "cancel_initiated_at": None,
+        "ended_at": None,
+        "model": model,
+        "results_url": None,
+        "requests": requests_data,
     }
     _save_batch(batch)
     return batch
@@ -143,7 +159,7 @@ def list_batches(status: str = None, limit: int = 20, after_id: str = None) -> d
     if after_id:
         idx = next((i for i, b in enumerate(items) if b["id"] == after_id), -1)
         if idx != -1:
-            items = items[idx + 1:]
+            items = items[idx + 1 :]
     has_more = len(items) > limit
     items = items[:limit]
     public_items = []
@@ -151,7 +167,8 @@ def list_batches(status: str = None, limit: int = 20, after_id: str = None) -> d
         pb = {k: v for k, v in b.items() if k != "requests"}
         public_items.append(pb)
     return {
-        "data": public_items, "has_more": has_more,
+        "data": public_items,
+        "has_more": has_more,
         "first_id": items[0]["id"] if items else None,
         "last_id": items[-1]["id"] if items else None,
     }
@@ -227,7 +244,9 @@ def delete_batch(batch_id: str, results_dir: str = None) -> bool:
     return True
 
 
-async def process_batch_requests(batch_id: str, process_fn, batch_store_dir: str = None) -> None:
+async def process_batch_requests(
+    batch_id: str, process_fn, batch_store_dir: str = None
+) -> None:
     batch = get_batch(batch_id)
     if batch is None:
         return
@@ -239,7 +258,9 @@ async def process_batch_requests(batch_id: str, process_fn, batch_store_dir: str
             resp = await process_fn(req)
             result = {"custom_id": req.get("custom_id", ""), "result": resp}
         except Exception as e:
-            result = {"custom_id": req.get("custom_id", ""), "error": {"type": "api_error", "message": str(e)[:500]}}
+            result = {
+                "custom_id": req.get("custom_id", ""),
+                "error": {"type": "api_error", "message": str(e)[:500]},
+            }
         add_batch_result(batch_id, result)
     finalize_batch(batch_id)
-

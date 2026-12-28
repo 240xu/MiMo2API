@@ -1,0 +1,40 @@
+id:27338c4634d2a1211617a53370a52725
+event:dialogId
+data:{"content":"36238863"}
+
+id:27338c4634d2a1211617a53370a52725
+event:message
+data:{"messageType":"assistant","reasoningContent":"The user asks"}
+
+id:27338c4634d2a1211617a53370a52725
+event:message
+data:{"messageType":"assistant","reasoningContent":" to"}
+
+id:27338c4634d2a1211617a53370a52725
+event:message
+data:{"messageType":"assistant","reasoningContent":" reply with the"}
+
+id:27338c4634d2a1211617a53370a52725
+event:message
+data:{"messageType":"assistant","reasoningContent":" single word:"}
+
+id:27338c4634d2a1211617a53370a52725
+event:message
+data:{"messageType":"assistant","reasoningContent":" pong."}
+
+id:27338c4634d2a1211617a53370a52725
+event:message
+data:{"messageType":"assistant","content":"pong"}
+
+id:27338c4634d2a1211617a53370a52725
+event:usage
+data:{"promptTokens":3800,"completionTokens":16,"totalTokens":3816,"nativeUsage":{"completion_tokens":16,"prompt_tokens":3800,"total_tokens":3816,"prompt_tokens_details":{"cached_tokens":3776},"completion_tokens_details":{"reasoning_tokens":13}}}
+
+id:27338c4634d2a1211617a53370a52725
+event:usage
+data:{"promptTokens":3800,"completionTokens":16,"totalTokens":3816,"nativeUsage":{"completion_tokens":16,"prompt_tokens":3800,"total_tokens":3816,"prompt_tokens_details":{"cached_tokens":3776},"completion_tokens_details":{"reasoning_tokens":13}}}
+
+id:27338c4634d2a1211617a53370a52725
+event:finish
+data:{"content":"[DONE]"}
+

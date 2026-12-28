@@ -37,24 +37,49 @@ def _save(data: dict) -> None:
     SESSION_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2))
 
 
-def _fingerprint(messages: list) -> str:
-    """计算消息列表的 SHA256 指纹。
+def _fp_meta(messages: list):
+    """(sha256指纹, 非system消息数)。
 
-    只取最后 5 条非 system 消息，每条消息截断到前 200 字符。
-    与 GoblinHonest 的 calculateMessageFingerprint 策略一致。
+    指纹纳入 system 与 tool_calls（原实现两者都忽略）：
+    - 改 system 应视为新对话，否则旧 conv 携带旧系统指令继续
+    - tool_calls 消息 content=None，忽略工具轨迹=不同工具路径同指纹（串台）
+    窗口=最后 10 条非 system × 每条 2000 字（防「前缀相同事实在后」串台）。
     """
-    non_sys = [m for m in messages if getattr(m, 'role', '') != 'system']
-    recent = non_sys[-5:]
-    if not recent:
-        return ''
-    content = json.dumps([
-        {
-            "role": getattr(m, 'role', ''),
-            "content": str(getattr(m, 'content', ''))[:200],
+    systems = []
+    non_sys = []
+    for m in messages:
+        role = getattr(m, "role", "")
+        if role == "system":
+            systems.append(str(getattr(m, "content", ""))[:2000])
+        else:
+            non_sys.append(m)
+    entries = []
+    for m in non_sys[-10:]:
+        entry = {
+            "role": getattr(m, "role", ""),
+            "content": str(getattr(m, "content", ""))[:2000],
         }
-        for m in recent
-    ], sort_keys=True)
-    return hashlib.sha256(content.encode()).hexdigest()
+        tc = getattr(m, "tool_calls", None)
+        if tc:
+            try:
+                entry["tool_calls"] = json.dumps(tc, sort_keys=True, default=str)[:2000]
+            except Exception:
+                entry["tool_calls"] = str(tc)[:2000]
+        tcid = getattr(m, "tool_call_id", None)
+        if tcid:
+            entry["tool_call_id"] = str(tcid)
+        entries.append(entry)
+    if not entries:
+        return "", 0
+    payload = json.dumps(
+        {"system": systems, "msgs": entries}, sort_keys=True, ensure_ascii=False
+    )
+    return hashlib.sha256(payload.encode()).hexdigest(), len(non_sys)
+
+
+def _fingerprint(messages: list) -> str:
+    """计算消息列表的 SHA256 指纹（详见 _fp_meta）。"""
+    return _fp_meta(messages)[0]
 
 
 def _is_continuation(messages: list, stored_fingerprint: str) -> bool:
@@ -66,16 +91,15 @@ def _is_continuation(messages: list, stored_fingerprint: str) -> bool:
     if not stored_fingerprint:
         return False
 
-    non_sys = [m for m in messages if getattr(m, 'role', '') != 'system']
+    non_sys = [m for m in messages if getattr(m, "role", "") != "system"]
     # 只有 1 条非 system 消息 → 新对话
     if len(non_sys) < 2:
         return False
 
     for i in range(len(non_sys), 0, -1):
-        slice_msgs = (
-            [m for m in messages if getattr(m, 'role', '') == 'system']
-            + non_sys[:i]
-        )
+        slice_msgs = [
+            m for m in messages if getattr(m, "role", "") == "system"
+        ] + non_sys[:i]
         slice_fp = _fingerprint(slice_msgs)
         if slice_fp == stored_fingerprint:
             return True
@@ -103,7 +127,7 @@ def get_or_create_session(
     db = _load()
     key = f"account_{account_id}"
     sessions = db.get(key, [])
-    current_fp = _fingerprint(messages)
+    current_fp, current_n = _fp_meta(messages)
 
     if not current_fp:
         # 空消息 → 全新的会话
@@ -112,26 +136,31 @@ def get_or_create_session(
     now = time.time()
 
     # 清理过期会话
-    sessions = [s for s in sessions if now - s.get('last_used', 0) < SESSION_TTL]
+    sessions = [s for s in sessions if now - s.get("last_used", 0) < SESSION_TTL]
 
     # 尝试匹配现有会话
     for s in sessions:
-        if s.get('model') != model:
+        if s.get("model") != model:
             continue
-        if not s.get('fingerprint'):
+        if not s.get("fingerprint"):
+            continue
+        # 单轮(1条消息)指纹不参与续接：两条同首消息的独立对话会在
+        # 第二轮互相撞进对方会话（串台实证）；代价=第二轮全量重发一次
+        if (s.get("fp_n") or 0) < 2:
             continue
 
-        if _is_continuation(messages, s['fingerprint']):
+        if _is_continuation(messages, s["fingerprint"]):
             # token 超限检查
-            if s.get('prompt_tokens', 0) > TOKEN_THRESHOLD:
+            if s.get("prompt_tokens", 0) > TOKEN_THRESHOLD:
                 # 超限 → 清屏，跳出匹配创建新会话
                 continue
 
             # 复用会话：更新指纹和最后使用时间
-            s['fingerprint'] = current_fp
-            s['last_used'] = now
+            s["fingerprint"] = current_fp
+            s["fp_n"] = current_n
+            s["last_used"] = now
             _save({**db, key: sessions})
-            return s['conversation_id'], False
+            return s["conversation_id"], False
 
     # 没有匹配的会话 → 创建新会话
     return _create_new(key, model, sessions, db)
@@ -141,16 +170,19 @@ def _create_new(key: str, model: str, sessions: list, db: dict) -> tuple:
     """创建新会话并持久化。"""
     now = time.time()
     conv_id = uuid.uuid4().hex[:32]
-    current_fp = ''  # 空指纹，首次使用时由 update_tokens 更新
+    current_fp = ""  # 空指纹，首次使用时由 update_tokens 更新
 
-    sessions.append({
-        'conversation_id': conv_id,
-        'fingerprint': current_fp,
-        'prompt_tokens': 0,
-        'model': model,
-        'created': now,
-        'last_used': now,
-    })
+    sessions.append(
+        {
+            "conversation_id": conv_id,
+            "fingerprint": current_fp,
+            "fp_n": 0,
+            "prompt_tokens": 0,
+            "model": model,
+            "created": now,
+            "last_used": now,
+        }
+    )
 
     # 限制每个账号的会话数
     if len(sessions) > MAX_SESSIONS_PER_ACCOUNT:
@@ -165,13 +197,14 @@ def update_fingerprint(account_id: str, conversation_id: str, messages: list) ->
     db = _load()
     key = f"account_{account_id}"
     sessions = db.get(key, [])
-    fp = _fingerprint(messages)
+    fp, n = _fp_meta(messages)
     if not fp:
         return
     for s in sessions:
-        if s['conversation_id'] == conversation_id:
-            if not s.get('fingerprint'):
-                s['fingerprint'] = fp
+        if s["conversation_id"] == conversation_id:
+            if not s.get("fingerprint"):
+                s["fingerprint"] = fp
+                s["fp_n"] = n
             break
     _save({**db, key: sessions})
 
@@ -189,9 +222,9 @@ def update_tokens(account_id: str, conversation_id: str, prompt_tokens: int) -> 
     key = f"account_{account_id}"
     sessions = db.get(key, [])
     for s in sessions:
-        if s['conversation_id'] == conversation_id:
-            s['prompt_tokens'] = max(s.get('prompt_tokens', 0), prompt_tokens)
-            s['last_used'] = time.time()
+        if s["conversation_id"] == conversation_id:
+            s["prompt_tokens"] = max(s.get("prompt_tokens", 0), prompt_tokens)
+            s["last_used"] = time.time()
             break
     _save({**db, key: sessions})
 
@@ -218,12 +251,14 @@ def get_expired_sessions(account_id: str = None, ttl: int = SESSION_TTL) -> list
         for s in db.get(key, []):
             age = now - s.get("last_used", s.get("created", now))
             if age > ttl:
-                expired.append((
-                    account_label,
-                    s["conversation_id"],
-                    s.get("model", ""),
-                    round(age / 86400, 1),
-                ))
+                expired.append(
+                    (
+                        account_label,
+                        s["conversation_id"],
+                        s.get("model", ""),
+                        round(age / 86400, 1),
+                    )
+                )
 
     return expired
 

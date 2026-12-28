@@ -8,6 +8,7 @@ import uuid
 import json
 import asyncio
 import re
+import os
 import httpx
 from typing import Optional, Tuple
 from pathlib import Path
@@ -15,16 +16,64 @@ from fastapi import APIRouter, HTTPException, Header, Request, Depends
 from fastapi.responses import StreamingResponse, Response, JSONResponse
 from .auth import verify_admin
 from .models import (
-    OpenAIRequest, OpenAIResponse, OpenAIChoice, OpenAIMessage,
-    OpenAIDelta, OpenAIUsage, ParseCurlRequest, TestAccountRequest
+    OpenAIRequest,
+    OpenAIResponse,
+    OpenAIChoice,
+    OpenAIMessage,
+    OpenAIDelta,
+    OpenAIUsage,
+    ParseCurlRequest,
+    TestAccountRequest,
 )
 from .config import config_manager, MimoAccount
-from .mimo_client import MimoClient, MimoApiError, stream_chat
-from .utils import parse_curl, build_query_from_messages, build_chunked_queries, extract_medias_from_messages, upload_media_to_mimo, upload_text_file_to_mimo
+from .mimo_client import MimoClient, MimoApiError
+from .mimo_protocol import (
+    CLAW_MODELS,
+    EXTRA_ULTRA_MODELS,
+    PATHS,
+    STUDIO_BASE,
+    THINK_CLOSE,
+    THINK_OPEN,
+    build_asr_recognize_body,
+    build_cookies_from_account,
+    build_headers,
+    build_model_catalog,
+    build_params,
+    build_put_headers,
+    build_tts_generate_body,
+    generate_tts_style,
+    md5_hex,
+    latest_series as _protocol_latest_series,
+    model_context as _protocol_model_context,
+    model_kind as _protocol_model_kind,
+    parse_model_version as _protocol_parse_model_version,
+    parse_account_input,
+    parse_asr_status,
+    parse_tts_generate,
+    parse_tts_status,
+    parse_upload_info,
+)
+from .utils import (
+    parse_curl,
+    build_query_from_messages,
+    build_chunked_queries,
+    extract_medias_from_messages,
+    upload_media_to_mimo,
+    upload_text_file_to_mimo,
+)
 from .context_compressor import compress_messages, truncate_messages, should_compress
-from .tool_call import extract_tool_call, normalize_tool_call, get_tool_names, clean_tool_text  # build_tool_prompt unused
+from .tool_call import (
+    extract_tool_call,
+    normalize_tool_call,
+    get_tool_names,
+    clean_tool_text,
+)  # build_tool_prompt unused
 from .tool_sieve import StreamSieve
-from .usage_store import add_usage as _add_usage, get_usage as _get_usage, clear_usage as _clear_usage
+from .usage_store import (
+    add_usage as _add_usage,
+    get_usage as _get_usage,
+    clear_usage as _clear_usage,
+)
 from .session_store import (
     get_or_create_session as _get_or_create_session,
     update_tokens as _update_session_tokens,
@@ -38,78 +87,43 @@ from .response_store import (
     delete_response_record as _delete_response_record,
     update_response_record as _update_response_record,
 )
-from .tools import registry as tool_registry
-
-
-def format_tool_results(tool_results: list) -> str:
-    """将工具执行结果列表格式化为可读文本，返回给客户端。"""
-    if not tool_results:
-        return ""
-    lines = []
-    for item in tool_results:
-        name = item.get("name", "unknown")
-        res = item.get("result", {})
-        lines.append(f"[工具执行: {name}]")
-        if isinstance(res, dict):
-            if "error" in res:
-                lines.append(f"  ❌ {res['error']}")
-            elif name == "list_files" and "files" in res and "dirs" in res:
-                # 目录列表结果
-                lines.append(f"  目录: {res.get('path', '')}")
-                lines.append(f"  文件({len(res['files'])}): {', '.join(res['files'][:20])}{'...' if len(res['files']) > 20 else ''}")
-                lines.append(f"  文件夹({len(res['dirs'])}): {', '.join(res['dirs'][:20])}{'...' if len(res['dirs']) > 20 else ''}")
-            elif name == "shell" and "stdout" in res:
-                # shell 命令执行结果
-                lines.append(f"  stdout:\n{res.get('stdout', '')[:500]}")
-                if res.get("stderr"):
-                    lines.append(f"  stderr:\n{res.get('stderr', '')[:200]}")
-                lines.append(f"  exit_code: {res.get('exit_code', 'N/A')}")
-            elif "result" in res:
-                inner = res["result"]
-                if isinstance(inner, dict):
-                    lines.append(f"  {json.dumps(inner, ensure_ascii=False)[:200]}")
-                else:
-                    lines.append(f"  {str(inner)[:200]}")
-            else:
-                lines.append(f"  {str(res)[:200]}")
-        else:
-            lines.append(f"  {str(res)[:200]}")
-        lines.append("")
-    return "\n".join(lines)
 
 router = APIRouter()
 
 # ─── 常量 ─────────────────────────────────────────────────────
 
-THINK_OPEN = "<think>"
-THINK_CLOSE = "</think>"
-
-MODELS_CONFIG_URL = "https://aistudio.xiaomimimo.com/open-apis/bot/config"
+MODELS_CONFIG_URL = STUDIO_BASE + PATHS["bot_config"]
+FASTCHAT_CONFIG_URL = STUDIO_BASE + PATHS["fastchat_bot_config"]
 
 
 # ─── 模型上下文参数 ───────────────────────────────────────────
 # 官方数据：https://platform.xiaomimimo.com/static/docs/pricing.md
 
-def _model_context(model_id: str) -> dict:
-    """返回 (context_length, max_output_tokens) 或 (默认, 默认)。"""
-    m = model_id.lower()
-    # Pro / v2.5 系列 — 1M 上下文
-    if any(prefix in m for prefix in ("v2.5-pro", "v2-pro", "v2.5")):
-        return {"context_length": 1048576, "max_output_tokens": 131072}
-    # Flash — 256K 上下文, 64K 输出
-    if "v2-flash" in m or "v2-flash" in m:
-        return {"context_length": 262144, "max_output_tokens": 65536}
-    # Omni — 256K 上下文
-    if "v2-omni" in m:
-        return {"context_length": 262144, "max_output_tokens": 131072}
-    # 未知模型 → 不返回上下文信息
-    return None
 
-_models_cache = None
+def _model_context(model_id: str) -> dict:
+    return _protocol_model_context(model_id)
+
+
+_OFFLINE_CATALOG_PATH = Path(__file__).parent / "offline_catalog.json"
+
+
+def _load_offline_catalog():
+    try:
+        data = json.loads(_OFFLINE_CATALOG_PATH.read_text(encoding="utf-8"))
+        return list(data.get("models") or []), dict(data.get("meta") or {})
+    except Exception as e:
+        print(f"[模型发现] 离线目录加载失败: {e}")
+        return [], {}
+
+
+_OFFLINE_MODELS, _OFFLINE_META = _load_offline_catalog()
+_models_cache = list(_OFFLINE_MODELS) if _OFFLINE_MODELS else None
+_MODELS_META = dict(_OFFLINE_META)
 _models_lock = asyncio.Lock()
 
 
 # ─── API Key 验证 ─────────────────────────────────────────────
+
 
 def validate_api_key(authorization: Optional[str]) -> bool:
     if not authorization:
@@ -122,7 +136,6 @@ def validate_api_key(authorization: Optional[str]) -> bool:
 # 读 bot/config 的 modelConfigListNg；按 chat / tts / asr 各自取「最新版本系列」。
 # 例：chat 升到 v3 后只列 v3；TTS 若仍停在 v2.5 则仍列 v2.5。
 
-_MODELS_META: dict = {}  # model -> {"owned_by": "chat"|"tts"|"asr", "kind": ...}
 
 
 def _append_extra_models(models: list) -> list:
@@ -131,91 +144,53 @@ def _append_extra_models(models: list) -> list:
 
 
 def _model_kind(name: str) -> str:
-    n = (name or "").lower()
-    if "asr" in n:
-        return "asr"
-    if any(t in n for t in ("tts", "voiceclone", "voicedesign")):
-        return "tts"
-    return "chat"
+    return _protocol_model_kind(name)
 
 
 def _parse_model_version(name: str):
-    """mimo-v2.5-pro → (2, 5)；无版本号（如 clawm-alpha）→ None。"""
-    m = re.search(r"v(\d+)(?:\.(\d+))?", (name or "").lower())
-    if not m:
-        return None
-    return int(m.group(1)), int(m.group(2) or 0)
+    return _protocol_parse_model_version(name)
 
 
 def _latest_series(names: list) -> list:
-    """chat / tts / asr 各自只保留最高版本系列，保持 chat 在前。"""
-    groups = {"chat": [], "tts": [], "asr": []}
-    for n in names:
-        groups[_model_kind(n)].append(n)
-
-    out = []
-    for kind in ("chat", "tts", "asr"):
-        group = groups[kind]
-        ver_map = [(n, _parse_model_version(n)) for n in group]
-        versioned = [(n, v) for n, v in ver_map if v]
-        if not versioned:
-            continue
-        latest = max(v for _, v in versioned)
-        for n, v in versioned:
-            if v == latest:
-                out.append(n)
-    return out
+    return _protocol_latest_series(names)
 
 
-async def _do_discover() -> list:
+async def _do_discover(force_online: bool = False) -> list:
     global _models_cache, _MODELS_META
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            r = await client.get(MODELS_CONFIG_URL, headers={"User-Agent": "Mozilla/5.0"})
-            if r.status_code != 200:
-                print(f"[模型发现] config端点返回 {r.status_code}")
+    offline_models, offline_meta = _OFFLINE_MODELS, _OFFLINE_META
+    online = bool(force_online) and os.getenv("MIMO_OFFLINE", "0") != "1"
+    if online:
+        bot_cfg = None
+        fast_cfg = None
+        try:
+            async with httpx.AsyncClient(timeout=8) as client:
+                r = await client.get(MODELS_CONFIG_URL, headers={"User-Agent": "Mozilla/5.0"})
+                if r.status_code == 200:
+                    bot_cfg = r.json()
+                try:
+                    fr = await client.get(FASTCHAT_CONFIG_URL, headers={"User-Agent": "Mozilla/5.0"})
+                    if fr.status_code == 200:
+                        fast_cfg = fr.json()
+                except Exception as e:
+                    print(f"[模型发现] fastchat config 失败(忽略): {e}")
+            models, meta = build_model_catalog(bot_cfg, fast_cfg, EXTRA_ULTRA_MODELS, CLAW_MODELS)
+            if models:
                 async with _models_lock:
-                    _models_cache = []
-                    _MODELS_META = {}
-                return []
-            data = r.json()
-            model_list = data.get("data", {}).get("modelConfigListNg") or []
-            raw = []
-            seen = set()
-            for m in model_list:
-                name = (m or {}).get("model")
-                if name and name not in seen:
-                    seen.add(name)
-                    raw.append(name)
-            if not raw:
-                print("[模型发现] modelConfigListNg 为空")
-                async with _models_lock:
-                    _models_cache = []
-                    _MODELS_META = {}
-                return []
-    except Exception as e:
-        print(f"[模型发现] 请求失败: {e}")
-        async with _models_lock:
-            _models_cache = []
-            _MODELS_META = {}
-        return []
-
-    models = _latest_series(raw)
-    # ultra 系（fastchat 网关独占）只在旧表 modelConfigList，由 ext.enableUltraspeed 开关控制
-    _d = data.get("data") or {}
-    if (_d.get("ext") or {}).get("enableUltraspeed"):
-        for m in _d.get("modelConfigList") or []:
-            name = (m or {}).get("model") or ""
-            if "ultraspeed" in name and name not in models:
-                models.append(name)
-    # 列表过滤短别名（只露规范名）；请求侧兼容由 TTS_MODEL_ALIASES 归一化负责
-    models = [n for n in models if n not in TTS_MODEL_ALIASES]
-    meta = {n: {"owned_by": _model_kind(n), "kind": _model_kind(n)} for n in models}
+                    _models_cache = models
+                    _MODELS_META = meta
+                print(f"[模型发现] 最新系列 {len(models)} 个: {models}")
+                return models
+            print("[模型发现] 在线配置为空, 回退离线目录")
+        except Exception as e:
+            print(f"[模型发现] 在线刷新失败, 回退离线目录: {e}")
     async with _models_lock:
-        _models_cache = models
-        _MODELS_META = meta
-    print(f"[模型发现] 最新系列 {len(models)} 个: {models}")
-    return models
+        if offline_models:
+            _models_cache = list(offline_models)
+            _MODELS_META = dict(offline_meta)
+            return list(_models_cache)
+        _models_cache = []
+        _MODELS_META = {}
+        return []
 
 
 def _model_entry(model_id: str) -> dict:
@@ -228,19 +203,21 @@ def _model_entry(model_id: str) -> dict:
         "owned_by": meta.get("owned_by") or "xiaomi",
     }
     if ctx:
-        obj.update({
-            "context_length": ctx["context_length"],
-            "context_window": ctx["context_length"],
-            "max_input_tokens": ctx["context_length"],
-            "max_output_tokens": ctx["max_output_tokens"],
-        })
+        obj.update(
+            {
+                "context_length": ctx["context_length"],
+                "context_window": ctx["context_length"],
+                "max_input_tokens": ctx["context_length"],
+                "max_output_tokens": ctx["max_output_tokens"],
+            }
+        )
     return obj
 
 
-async def discover_models() -> list:
+async def discover_models(force_online: bool = False) -> list:
     if config_manager.config.models:
         return _append_extra_models(config_manager.config.models.copy())
-    return await _do_discover()
+    return await _do_discover(force_online=force_online)
 
 
 def get_models_list() -> list:
@@ -253,7 +230,7 @@ def get_models_list() -> list:
 
 async def _background_refresh():
     try:
-        await _do_discover()
+        await _do_discover(force_online=True)
     except Exception as e:
         print(f"[模型发现] 后台刷新失败: {e}")
 
@@ -265,8 +242,11 @@ async def list_models(
 ):
     api_key = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
     if not validate_api_key(api_key):
-        raise HTTPException(status_code=401, detail={"error": {"message": "invalid api key"}})
-    asyncio.create_task(_background_refresh())
+        raise HTTPException(
+            status_code=401, detail={"error": {"message": "invalid api key"}}
+        )
+    if os.getenv("MIMO_MODELS_ONLINE", "0") == "1":
+        asyncio.create_task(_background_refresh())
     models = get_models_list()
     return {"object": "list", "data": [_model_entry(m) for m in models]}
 
@@ -278,8 +258,10 @@ async def refresh_models(
 ):
     api_key = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
     if not validate_api_key(api_key):
-        raise HTTPException(status_code=401, detail={"error": {"message": "invalid api key"}})
-    models = await discover_models()
+        raise HTTPException(
+            status_code=401, detail={"error": {"message": "invalid api key"}}
+        )
+    models = await discover_models(force_online=True)
     return {"object": "list", "data": [_model_entry(m) for m in models]}
 
 
@@ -291,16 +273,18 @@ async def get_model(
 ):
     api_key = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
     if not validate_api_key(api_key):
-        raise HTTPException(status_code=401, detail={"error": {"message": "invalid api key"}})
+        raise HTTPException(
+            status_code=401, detail={"error": {"message": "invalid api key"}}
+        )
     models = get_models_list()
     if model_id in models:
         return _model_entry(model_id)
-    raise HTTPException(status_code=404, detail={"error": {"message": f"Model {model_id} not found"}})
+    raise HTTPException(
+        status_code=404, detail={"error": {"message": f"Model {model_id} not found"}}
+    )
 
 
 # ─── 文本清洗辅助函数 ────────────────────────────────────────
-
-TOOL_MARKER_SNIPPETS = ("antml:invoke", "MiMoML|tool_calls", "TOOL_CALL:", "<function_call", "调用工具")
 
 
 def _strip_tool_result_blocks(text: str) -> str:
@@ -311,18 +295,18 @@ def _strip_tool_result_blocks(text: str) -> str:
     """
     if not text:
         return text
-    cleaned = re.sub(r'\[TOOL_RESULT\]\s*', '', text, flags=re.IGNORECASE)
-    cleaned = re.sub(r'\[/TOOL_RESULT\]\s*', '', cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r'\[tool_result\s+id=\S+\]\s*', '', cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\[TOOL_RESULT\]\s*", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\[/TOOL_RESULT\]\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\[tool_result\s+id=\S+\]\s*", "", cleaned, flags=re.IGNORECASE)
     # XML 格式: <tool_result>...</tool_result>（模型学会的另一种格式）
-    cleaned = re.sub(r'</?tool_result>\s*', '', cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"</?tool_result>\s*", "", cleaned, flags=re.IGNORECASE)
     return cleaned.strip()
 
 
 def _camel_case(name: str) -> str:
     """snake_case -> camelCase: web_search -> webSearch"""
-    parts = name.split('_')
-    return parts[0] + ''.join(p.capitalize() for p in parts[1:])
+    parts = name.split("_")
+    return parts[0] + "".join(p.capitalize() for p in parts[1:])
 
 
 def _strip_tool_name_prefix(text: str, tool_names: list) -> str:
@@ -335,10 +319,10 @@ def _strip_tool_name_prefix(text: str, tool_names: list) -> str:
     variants = []
     for n in tool_names:
         variants.append(re.escape(n))
-        if '_' in n:
+        if "_" in n:
             variants.append(re.escape(_camel_case(n)))
-    escaped = '|'.join(variants)
-    cleaned = re.sub(rf'^({escaped})\s*\n?', '', text.strip(), flags=re.IGNORECASE)
+    escaped = "|".join(variants)
+    cleaned = re.sub(rf"^({escaped})\s*\n?", "", text.strip(), flags=re.IGNORECASE)
     return cleaned.strip()
 
 
@@ -349,11 +333,20 @@ def _strip_mimo_prefix(text: str) -> str:
     """
     if not text:
         return text
-    prefixes = ['webSearch', 'getTimeInfo', 'getTime', 'sessionSearch',
-                'imageSearch', 'fileSearch', 'getLocation', 'webExtract',
-                'getWeather', 'calculator']
-    escaped = '|'.join(re.escape(p) for p in prefixes)
-    cleaned = re.sub(rf'^({escaped})\s*\n?', '', text.strip(), flags=re.IGNORECASE)
+    prefixes = [
+        "webSearch",
+        "getTimeInfo",
+        "getTime",
+        "sessionSearch",
+        "imageSearch",
+        "fileSearch",
+        "getLocation",
+        "webExtract",
+        "getWeather",
+        "calculator",
+    ]
+    escaped = "|".join(re.escape(p) for p in prefixes)
+    cleaned = re.sub(rf"^({escaped})\s*\n?", "", text.strip(), flags=re.IGNORECASE)
     return cleaned.strip()
 
 
@@ -367,7 +360,23 @@ def _clean_response_text(text: str, tool_names: list = None) -> str:
     return text
 
 
+def _clean_stream_segment(text: str, tool_names: list = None) -> str:
+    """流式分段专用：只清内容，原样保留分段首尾空白。
+
+    事件边界常落在词间空格上；整段清理管道会 strip 掉边界空白，
+    纯空白分段更会被剥成空串后丢弃 → 词粘连。此处先摘出首尾空白，
+    清理后原样接回；纯空白分段直接透传。
+    """
+    if not text.strip():
+        return text
+    lead = text[: len(text) - len(text.lstrip())]
+    trail = text[len(text.rstrip()) :]
+    cleaned = _clean_response_text(text, tool_names)
+    return lead + cleaned + trail if cleaned else ""
+
+
 # ─── Think 标签处理 ──────────────────────────────────────────
+
 
 def _safe_flush(text: str) -> Tuple[str, str]:
     """分割文本为 (安全发送, 保留在缓冲区)。
@@ -375,7 +384,7 @@ def _safe_flush(text: str) -> Tuple[str, str]:
     仅保留可能是 <think> 或 </think> 部分标签的最长后缀。
     其余全部立即刷新，避免 silence gap 导致客户端进入缓冲模式。
     """
-    last_lt = text.rfind('<')
+    last_lt = text.rfind("<")
     if last_lt == -1:
         return text, ""
     suffix = text[last_lt:]
@@ -395,42 +404,60 @@ def _split_think(text: str) -> Tuple[str, str]:
 
     end = text.find(THINK_CLOSE, start)
     if end == -1:
-        return text[:start].strip(), text[start + len(THINK_OPEN):]
+        return text[:start].strip(), text[start + len(THINK_OPEN) :]
 
-    think_content = text[start + len(THINK_OPEN):end]
-    main = text[:start] + text[end + len(THINK_CLOSE):]
+    think_content = text[start + len(THINK_OPEN) : end]
+    main = text[:start] + text[end + len(THINK_CLOSE) :]
     return main.strip(), think_content
 
 
 # ─── 响应构建 ─────────────────────────────────────────────────
 
+
 def _build_response(
-    msg_id: str, model: str,
-    content: str = None, tool_calls: list = None,
-    finish_reason: str = "stop", usage: dict = None
+    msg_id: str,
+    model: str,
+    content: str = None,
+    tool_calls: list = None,
+    finish_reason: str = "stop",
+    usage: dict = None,
+    reasoning: str = None,
 ) -> OpenAIResponse:
-    """统一构建 OpenAI 非流式响应。"""
-    message = OpenAIMessage(role="assistant", content=content, tool_calls=tool_calls)
+    """统一构建 OpenAI 非流式响应。思考内容走 reasoning_content，不混入 content。"""
+    message = OpenAIMessage(
+        role="assistant",
+        content=content,
+        tool_calls=tool_calls,
+        reasoning_content=reasoning or None,
+    )
     usage_obj = None
     if usage:
         usage_obj = OpenAIUsage(
             prompt_tokens=usage.get("promptTokens", 0),
             completion_tokens=usage.get("completionTokens", 0),
-            total_tokens=usage.get("promptTokens", 0) + usage.get("completionTokens", 0)
+            total_tokens=usage.get("promptTokens", 0)
+            + usage.get("completionTokens", 0),
         )
     return OpenAIResponse(
-        id=msg_id, object="chat.completion",
-        created=int(time.time()), model=model,
+        id=msg_id,
+        object="chat.completion",
+        created=int(time.time()),
+        model=model,
         choices=[OpenAIChoice(index=0, message=message, finish_reason=finish_reason)],
-        usage=usage_obj or OpenAIUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+        usage=usage_obj
+        or OpenAIUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
     )
 
 
 def _build_chunk(
-    msg_id: str, model: str,
-    content: str = None, reasoning: str = None,
-    tool_calls: list = None, finish_reason: str = None,
-    role: str = None, created: int = None
+    msg_id: str,
+    model: str,
+    content: str = None,
+    reasoning: str = None,
+    tool_calls: list = None,
+    finish_reason: str = None,
+    role: str = None,
+    created: int = None,
 ) -> str:
     """统一构建 SSE chunk 字符串。
 
@@ -439,25 +466,26 @@ def _build_chunk(
     reasoning 同时输出 reasoning 和 reasoning_content（RikkaHub 兼容）。
     """
     delta = OpenAIDelta(
-        role=role, content=content,
-        reasoning=reasoning, tool_calls=tool_calls
+        role=role, content=content, reasoning=reasoning, tool_calls=tool_calls
     )
     chunk = OpenAIResponse(
-        id=msg_id, object="chat.completion.chunk",
+        id=msg_id,
+        object="chat.completion.chunk",
         created=created if created is not None else int(time.time()),
         model=model,
-        choices=[OpenAIChoice(index=0, delta=delta, finish_reason=finish_reason)]
+        choices=[OpenAIChoice(index=0, delta=delta, finish_reason=finish_reason)],
     )
     data = chunk.dict(exclude_none=True)
     if reasoning:
-        for choice in data.get('choices', []):
-            d = choice.get('delta', {})
-            if 'reasoning' in d:
-                d['reasoning_content'] = reasoning
+        for choice in data.get("choices", []):
+            d = choice.get("delta", {})
+            if "reasoning" in d:
+                d["reasoning_content"] = reasoning
     return f"data: {json.dumps(data)}\n\n"
 
 
 # ─── 聊天接口 ─────────────────────────────────────────────────
+
 
 @router.post("/v1/chat/completions")
 async def chat_completions(
@@ -467,7 +495,9 @@ async def chat_completions(
 ):
     api_key = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
     if not validate_api_key(api_key):
-        raise HTTPException(status_code=401, detail={"error": {"message": "invalid api key"}})
+        raise HTTPException(
+            status_code=401, detail={"error": {"message": "invalid api key"}}
+        )
 
     """OpenAI兼容的聊天接口。"""
 
@@ -490,21 +520,37 @@ async def chat_completions(
     # except Exception:
     #     pass
 
-    account = config_manager.get_next_account()
+    account = config_manager.get_account_for_messages(request.messages)
     if not account:
-        raise HTTPException(status_code=503, detail={"error": {"message": "no mimo account"}})
+        raise HTTPException(
+            status_code=503, detail={"error": {"message": "no mimo account"}}
+        )
 
     # 转换 tools 为字典列表
-    tools_dict = [t.dict() if hasattr(t, 'dict') else t for t in request.tools] if request.tools else None
+    tools_dict = (
+        [t.dict() if hasattr(t, "dict") else t for t in request.tools]
+        if request.tools
+        else None
+    )
 
     # 提取媒体和文本文件
-    query_text, base64_medias, text_files, processed_msgs = extract_medias_from_messages(request.messages)
+    query_text, base64_medias, text_files, processed_msgs = (
+        extract_medias_from_messages(request.messages)
+    )
     effective_model = request.model
 
     # TTS via /v1/chat/completions：检测 audio 字段和 TTS 模型名
-    if hasattr(request, 'audio') and request.audio and ('-tts' in effective_model or '-voicedesign' in effective_model):
+    if (
+        hasattr(request, "audio")
+        and request.audio
+        and ("-tts" in effective_model or "-voicedesign" in effective_model)
+    ):
         acct_tts = await _get_tts_account()
-        voice_name = request.audio.get("voice", "alloy") if isinstance(request.audio, dict) else "alloy"
+        voice_name = (
+            request.audio.get("voice", "alloy")
+            if isinstance(request.audio, dict)
+            else "alloy"
+        )
         user_content = ""
         synth_text = ""
         for msg in request.messages:
@@ -513,32 +559,117 @@ async def chat_completions(
             elif msg.role == "assistant" and isinstance(msg.content, str):
                 synth_text = msg.content
         if not synth_text:
-            raise HTTPException(status_code=400, detail={"error": {"message": "assistant message is required for TTS"}})
-        audio_bytes = await _tts_generate(effective_model, synth_text, voice_name, user_content, 1.0, acct_tts)
+            raise HTTPException(
+                status_code=400,
+                detail={"error": {"message": "assistant message is required for TTS"}},
+            )
+        audio_bytes = await _tts_generate(
+            effective_model, synth_text, voice_name, user_content, 1.0, acct_tts
+        )
         import base64 as b64_mod
+
         b64_data = b64_mod.b64encode(audio_bytes).decode()
         now_ts = int(time.time())
-        return JSONResponse(content={
-            "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
-            "object": "chat.completion",
-            "created": now_ts,
-            "model": effective_model,
-            "choices": [{
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": None,
-                    "audio": {
-                        "id": f"audio-{uuid.uuid4().hex[:12]}",
-                        "data": b64_data,
-                        "expires_at": now_ts + 3600,
-                    },
+        return JSONResponse(
+            content={
+                "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                "object": "chat.completion",
+                "created": now_ts,
+                "model": effective_model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "audio": {
+                                "id": f"audio-{uuid.uuid4().hex[:12]}",
+                                "data": b64_data,
+                                "expires_at": now_ts + 3600,
+                            },
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
                 },
-                "finish_reason": "stop",
-            }],
-            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-        })
+            }
+        )
 
+    # ---- Claw channel: /c suffix -> mimo-claw WS (thinking) ----
+    # fall back to plain chat when instance/quota unavailable
+    if effective_model.endswith("/c"):
+        base_model = effective_model[:-2]
+        try:
+            from .claw_client import claw_chat, _transcript
+
+            _prompt = _transcript(request.messages)
+            claw_text, claw_think = await asyncio.to_thread(
+                claw_chat, account, request.messages
+            )
+            msg_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+            _pt = max(len(_prompt) // 4, 1)
+            _ct = max((len(claw_text) + len(claw_think)) // 4, 1)
+            claw_usage = {"promptTokens": _pt, "completionTokens": _ct}
+            # Claw 正文同样可能携带上游罐头错误 → 统一转真错误码
+            _raise_if_error_content(
+                claw_text, model=effective_model, account=account.user_id
+            )
+            # Claw 成功路径此前完全绕过入账 → 补记（流式/非流式共用一次）
+            _add_usage(request.model, _pt, _ct)
+            if request.stream:
+
+                async def _claw_sse():
+                    mid = msg_id
+                    yield _build_chunk(mid, effective_model, role="assistant")
+                    if claw_think:
+                        yield _build_chunk(mid, effective_model, reasoning=claw_think)
+                    if claw_text:
+                        yield _build_chunk(mid, effective_model, content=claw_text)
+                    yield _build_chunk(mid, effective_model, finish_reason="stop")
+                    u = {
+                        "prompt_tokens": _pt,
+                        "completion_tokens": _ct,
+                        "total_tokens": _pt + _ct,
+                    }
+                    payload = {
+                        "id": mid,
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": effective_model,
+                        "choices": [],
+                        "usage": u,
+                    }
+                    sep = chr(10) * 2
+                    yield "data: " + json.dumps(payload) + sep
+                    yield "data: [DONE]" + sep
+
+                return StreamingResponse(
+                    _gate_chat_canned(_claw_sse()),
+                    media_type="text/event-stream",
+                    headers={
+                        "Cache-Control": "no-cache, no-transform",
+                        "X-Accel-Buffering": "no",
+                        "Connection": "keep-alive",
+                    },
+                )
+            return _build_response(
+                msg_id,
+                effective_model,
+                content=claw_text,
+                finish_reason="stop",
+                usage=claw_usage,
+                reasoning=claw_think or None,
+            )
+        except HTTPException:
+            # 罐头错误(429/413)必须冒泡，不得吞进回退分支
+            raise
+        except Exception as _claw_e:
+            print(f"[Claw] /c channel failed, fallback: {_claw_e}")
+            effective_model = base_model
     multi_medias = []
     if base64_medias:
         for media in base64_medias:
@@ -569,8 +700,7 @@ async def chat_completions(
     conv_id, conv_is_new = _get_or_create_session(
         account.user_id, request.messages, request.model
     )
-    # 立即用当前消息更新指纹（对新会话：设置初值；对已有会话：更新续接后的指纹）
-    _update_session_fingerprint(account.user_id, conv_id, request.messages)
+    # 指纹只在成功后写入（原实现请求前先写：失败后重试会被判续接→只发尾句打空 conv）
 
     # 续接会话时只发增量消息（MiMo 服务端已有 conversationId 上下文）
     # 新会话时构建全量 query，超长则根据模式裁剪或压缩
@@ -584,14 +714,20 @@ async def chat_completions(
             query = chunks[-1]
             for warmup_query in chunks[:-1]:
                 try:
-                    await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id)
-                    print(f"[QueryGuard] Sent warmup chunk ({len(warmup_query)} chars) to conv {conv_id[:8]}")
+                    await client.call_api(
+                        warmup_query, False, effective_model, conversation_id=conv_id
+                    )
+                    print(
+                        f"[QueryGuard] Sent warmup chunk ({len(warmup_query)} chars) to conv {conv_id[:8]}"
+                    )
                 except Exception as e:
                     print(f"[QueryGuard] Warmup chunk failed: {e}")
         else:
             query = build_query_from_messages(
-                request.messages, tools=tools_dict, passthrough=passthrough_mode,
-                continuation=True
+                request.messages,
+                tools=tools_dict,
+                passthrough=passthrough_mode,
+                continuation=True,
             )
     else:
         # 新会话且超长：根据 compression_mode 选择处理方式
@@ -602,14 +738,15 @@ async def chat_completions(
         else:
             # 裁剪模式：直接裁剪，不需要 LLM 调用
             request.messages = truncate_messages(request.messages)
-            _update_session_fingerprint(account.user_id, conv_id, request.messages)
             chunks = build_chunked_queries(
                 request.messages, tools=tools_dict, passthrough=passthrough_mode
             )
             query = chunks[-1]
             for warmup_query in chunks[:-1]:
                 try:
-                    await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id)
+                    await client.call_api(
+                        warmup_query, False, effective_model, conversation_id=conv_id
+                    )
                 except Exception as e:
                     print(f"[QueryGuard] Warmup chunk failed: {e}")
             needs_compression = False  # 已裁剪，不需要流式压缩
@@ -617,44 +754,78 @@ async def chat_completions(
     # 流式响应
     if request.stream:
         return StreamingResponse(
-            _stream_response(client, query, thinking, effective_model, tools_dict, multi_medias, passthrough=passthrough_mode,
-                             conv_id=conv_id, account_id=account.user_id,
-                             needs_compression=needs_compression,
-                             raw_messages=request.messages if needs_compression else None,
-                             raw_tools=tools_dict if needs_compression else None,
-                             raw_passthrough=passthrough_mode if needs_compression else None,
-                             effective_model=effective_model,
-                             reasoning_effort=reasoning_effort),
+            _fp_after_stream(
+                _gate_chat_canned(
+                    _stream_response(
+                        client,
+                        query,
+                        thinking,
+                        effective_model,
+                        tools_dict,
+                        multi_medias,
+                        passthrough=passthrough_mode,
+                        conv_id=conv_id,
+                        account_id=account.user_id,
+                        needs_compression=needs_compression,
+                        raw_messages=request.messages if needs_compression else None,
+                        raw_tools=tools_dict if needs_compression else None,
+                        raw_passthrough=passthrough_mode if needs_compression else None,
+                        effective_model=effective_model,
+                        reasoning_effort=reasoning_effort,
+                    ),
+                ),
+                account.user_id,
+                conv_id,
+                request.messages,
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",
                 "X-Accel-Buffering": "no",
                 "Connection": "keep-alive",
-            }
+            },
         )
 
     # 非流式响应
     if needs_compression:
         # 静默压缩（用户等待中，不额外提示）
-        _, request.messages = await compress_messages(request.messages, effective_model, client)
+        _, request.messages = await compress_messages(
+            request.messages, effective_model, client
+        )
         chunks = build_chunked_queries(
             request.messages, tools=tools_dict, passthrough=passthrough_mode
         )
         query = chunks[-1]
         for warmup_query in chunks[:-1]:
             try:
-                await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id)
+                await client.call_api(
+                    warmup_query, False, effective_model, conversation_id=conv_id
+                )
             except Exception as e:
                 print(f"[QueryGuard] Warmup chunk failed: {e}")
     try:
         content, think_content, usage, citations = await client.call_api(
-            query, thinking, effective_model, multi_medias, conversation_id=conv_id,
-            reasoning_effort=reasoning_effort)
+            query,
+            thinking,
+            effective_model,
+            multi_medias,
+            conversation_id=conv_id,
+            reasoning_effort=reasoning_effort,
+        )
+
+        # 罐头错误先于计费判定（原实现在 _add_usage 之后才 raise → 429 也计费）
+        _raise_if_error_content(content, model=request.model, account=account.user_id)
 
         # 保存用量
         if usage:
-            _add_usage(request.model, usage.get("promptTokens", 0), usage.get("completionTokens", 0))
-            _update_session_tokens(account.user_id, conv_id, usage.get("promptTokens", 0))
+            _add_usage(
+                request.model,
+                usage.get("promptTokens", 0),
+                usage.get("completionTokens", 0),
+            )
+            _update_session_tokens(
+                account.user_id, conv_id, usage.get("promptTokens", 0)
+            )
 
         # 首次消息：记录真实指纹
         _update_session_fingerprint(account.user_id, conv_id, request.messages)
@@ -667,7 +838,6 @@ async def chat_completions(
         # 提取工具调用
         tool_names = []
         tool_calls = None
-        _raw_for_marker = content
         if tools_dict:
             tool_names = get_tool_names(tools_dict)
             result = extract_tool_call(content, tool_names)
@@ -683,65 +853,52 @@ async def chat_completions(
             content = clean_tool_text(content)
         content = _strip_tool_name_prefix(content, tool_names)
 
-        # 格式失败反馈（非流式）：出现过工具标记但没解析出调用 → 明确告知格式，打断瞎猜循环
-        if tools_dict and not tool_calls and _raw_for_marker and any(
-            mk in _raw_for_marker for mk in TOOL_MARKER_SNIPPETS
-        ):
-            content = (content or "").rstrip() + "\n\n[提示] 工具调用格式无法解析、未执行。请只用 <|MiMoML|tool_calls><|MiMoML|invoke name=\"...\"><|MiMoML|parameter name=\"...\"><![CDATA[...]]></|MiMoML|parameter></|MiMoML|invoke></|MiMoML|tool_calls> 格式重新输出一次工具调用；不要用 antml（会被上游拦截），不要尝试其他格式。"
-
-        # 服务端执行工具调用（非内置两个工具：search / scrape）
-        # 内置两个工具由上游原生执行；其他工具由本服务端执行并返回结果。
-        if tool_calls:
-            tool_results = []
-            for tc in tool_calls:
-                fn = tc.get("function", {}) if isinstance(tc, dict) else {}
-                name = fn.get("name", "")
-                args = fn.get("arguments", "{}")
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except (json.JSONDecodeError, ValueError):
-                        args = {"input": args}
-                if tool_registry.has(name):
-                    res = tool_registry.execute(name, args)
-                    tool_results.append({"name": name, "result": res})
-                else:
-                    tool_results.append({"name": name, "result": {"error": f"未知工具: {name}"}})
-
-            # 格式化结果为文本，返回给客户端
-            content = format_tool_results(tool_results)
-
-            # 工具执行完成，不再返回 tool_calls
-            tool_calls = None
+        # 罐头错误（繁忙/超长）→ 真错误码，别当正常回复返回
+        _raise_if_error_content(content, model=request.model, account=account.user_id)
 
         if tool_calls:
             return _build_response(
-                msg_id, request.model,
-                content=None, tool_calls=tool_calls,
-                finish_reason="tool_calls", usage=usage
+                msg_id,
+                effective_model,
+                content=None,
+                tool_calls=tool_calls,
+                finish_reason="tool_calls",
+                usage=usage,
             )
         else:
-            full_content = content
-            if think_content:
-                full_content = f"{THINK_OPEN}{think_content}{THINK_CLOSE}\n{content}"
             return _build_response(
-                msg_id, request.model,
-                content=full_content, finish_reason="stop", usage=usage
+                msg_id,
+                effective_model,
+                content=content,
+                finish_reason="stop",
+                usage=usage,
+                reasoning=think_content or None,
             )
 
+    except HTTPException:
+        raise
     except MimoApiError as e:
-        raise HTTPException(status_code=e.status_code, detail={"error": {"message": f"MiMo API: {e.response_body[:200]}"}})
+        raise HTTPException(
+            status_code=e.status_code,
+            detail={"error": {"message": f"MiMo API: {e.response_body[:200]}"}},
+        )
     except Exception as e:
         import traceback
+
         traceback.print_exc()
         raise HTTPException(status_code=500, detail={"error": {"message": str(e)}})
 
 
 async def _stream_response(
-    client: MimoClient, query: str, thinking: bool, model: str,
-    tools: list = None, multi_medias: list = None,
+    client: MimoClient,
+    query: str,
+    thinking: bool,
+    model: str,
+    tools: list = None,
+    multi_medias: list = None,
     passthrough: bool = False,
-    conv_id: str = None, account_id: str = None,
+    conv_id: str = None,
+    account_id: str = None,
     needs_compression: bool = False,
     raw_messages: list = None,
     raw_tools: list = None,
@@ -772,11 +929,17 @@ async def _stream_response(
     if needs_compression and raw_messages:
         mode = "compress"  # 默认 LLM 压缩（裁剪模式已在 chat_completions 里处理）
         if mode == "compress":
-            yield _build_chunk(msg_id, model, created=created_t, content="正在压缩上下文，请稍候...")
+            yield _build_chunk(
+                msg_id, model, created=created_t, content="正在压缩上下文，请稍候..."
+            )
             print(f"[ContextCompressor] 开始 LLM 压缩 {len(raw_messages)} 条消息")
-            _, compressed_msgs = await compress_messages(raw_messages, effective_model, client)
+            _, compressed_msgs = await compress_messages(
+                raw_messages, effective_model, client
+            )
         else:
-            yield _build_chunk(msg_id, model, created=created_t, content="正在裁剪上下文，请稍候...")
+            yield _build_chunk(
+                msg_id, model, created=created_t, content="正在裁剪上下文，请稍候..."
+            )
             compressed_msgs = truncate_messages(raw_messages)
         chunks = build_chunked_queries(
             compressed_msgs, tools=raw_tools, passthrough=raw_passthrough
@@ -784,10 +947,14 @@ async def _stream_response(
         query = chunks[-1]
         for warmup_query in chunks[:-1]:
             try:
-                await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id)
+                await client.call_api(
+                    warmup_query, False, effective_model, conversation_id=conv_id
+                )
             except Exception as e:
                 print(f"[QueryGuard] Warmup chunk failed: {e}")
-        yield _build_chunk(msg_id, model, created=created_t, content="处理完成，正在生成回复...")
+        yield _build_chunk(
+            msg_id, model, created=created_t, content="处理完成，正在生成回复..."
+        )
 
     has_tools = tools is not None
 
@@ -799,20 +966,23 @@ async def _stream_response(
             # ═══════════════════════════════════════════════════
             tool_names = get_tool_names(tools)
             sieve = StreamSieve(
-                mode='tool_call',
+                mode="tool_call",
                 parse_fn=lambda text: extract_tool_call(text, tool_names),
             )
             collected_tool_calls = []
-            saw_marker = False  # 是否见过工具标记（格式失败反馈用）
-            content_buffer_chunks = []  # 工具调用命中后的正文缓冲（命中前正文实时流出）
+            content_buffer_chunks = []  # 缓冲正文：命中工具调用时丢弃，否则收尾补发
             in_think = False
             buffer = ""
             last_usage = None
 
             pending_text = ""
-            async for sse_data in stream_chat(
-                client, query, thinking, model, multi_medias,
-                conversation_id=conv_id, reasoning_effort=reasoning_effort,
+            async for sse_data in client.stream_api(
+                query,
+                thinking,
+                model,
+                multi_medias,
+                conversation_id=conv_id,
+                reasoning_effort=reasoning_effort,
             ):
                 if sse_data.get("type") == "usage":
                     last_usage = sse_data
@@ -820,9 +990,6 @@ async def _stream_response(
                 chunk = sse_data.get("content", "")
                 if not chunk:
                     continue
-
-                if not saw_marker and any(mk in chunk for mk in TOOL_MARKER_SNIPPETS):
-                    saw_marker = True
 
                 buffer += chunk.replace("\x00", "")
 
@@ -833,32 +1000,28 @@ async def _stream_response(
                         if idx != -1:
                             safe, keep = _safe_flush(buffer[:idx])
                             if safe:
-                                # Feed through sieve — 工具命中前正文实时流出，命中后缓冲
+                                # Feed through sieve — stream text, collect tool calls
                                 for ev in sieve.feed(safe):
-                                    if ev.type == 'text':
-                                        clean = _clean_response_text(ev.data, tool_names)
+                                    if ev.type == "text":
+                                        clean = _clean_stream_segment(
+                                            ev.data, tool_names
+                                        )
                                         if clean:
-                                            if collected_tool_calls:
-                                                content_buffer_chunks.append(clean)
-                                            else:
-                                                yield _build_chunk(msg_id, model, created=created_t, content=clean)
-                                    elif ev.type == 'tool_calls':
+                                            content_buffer_chunks.append(clean)
+                                    elif ev.type == "tool_calls":
                                         collected_tool_calls.extend(ev.data)
                             in_think = True
-                            buffer = buffer[idx + len(THINK_OPEN):]
+                            buffer = buffer[idx + len(THINK_OPEN) :]
                             continue
 
                         safe, keep = _safe_flush(buffer)
                         if safe:
                             for ev in sieve.feed(safe):
-                                if ev.type == 'text':
-                                    clean = _clean_response_text(ev.data, tool_names)
+                                if ev.type == "text":
+                                    clean = _clean_stream_segment(ev.data, tool_names)
                                     if clean:
-                                        if collected_tool_calls:
-                                            content_buffer_chunks.append(clean)
-                                        else:
-                                            yield _build_chunk(msg_id, model, created=created_t, content=clean)
-                                elif ev.type == 'tool_calls':
+                                        content_buffer_chunks.append(clean)
+                                elif ev.type == "tool_calls":
                                     collected_tool_calls.extend(ev.data)
                         buffer = keep
                         break
@@ -867,56 +1030,62 @@ async def _stream_response(
                         if idx != -1:
                             safe, keep = _safe_flush(buffer[:idx])
                             if safe:
-                                yield _build_chunk(msg_id, model, created=created_t, reasoning=safe)
+                                yield _build_chunk(
+                                    msg_id, model, created=created_t, reasoning=safe
+                                )
                             in_think = False
-                            buffer = buffer[idx + len(THINK_CLOSE):]
+                            buffer = buffer[idx + len(THINK_CLOSE) :]
                             continue
 
                         safe, keep = _safe_flush(buffer)
                         if safe:
-                            yield _build_chunk(msg_id, model, created=created_t, reasoning=safe)
+                            yield _build_chunk(
+                                msg_id, model, created=created_t, reasoning=safe
+                            )
                         buffer = keep
                         break
 
             # 正文留在 buffer 中的追加到 sieve
             if buffer and not in_think:
                 for ev in sieve.feed(buffer):
-                    if ev.type == 'text':
-                        clean = _clean_response_text(ev.data, tool_names)
+                    if ev.type == "text":
+                        clean = _clean_stream_segment(ev.data, tool_names)
                         if clean:
-                            if collected_tool_calls:
-                                content_buffer_chunks.append(clean)
-                            else:
-                                yield _build_chunk(msg_id, model, created=created_t, content=clean)
-                    elif ev.type == 'tool_calls':
+                            content_buffer_chunks.append(clean)
+                    elif ev.type == "tool_calls":
                         collected_tool_calls.extend(ev.data)
 
             # 刷新 sieve，回收最终残留 text/tool_calls
             for ev in sieve.flush():
-                if ev.type == 'text':
-                    clean = _clean_response_text(ev.data, tool_names)
+                if ev.type == "text":
+                    clean = _clean_stream_segment(ev.data, tool_names)
                     if clean:
-                        if collected_tool_calls:
-                            content_buffer_chunks.append(clean)
-                        else:
-                            yield _build_chunk(msg_id, model, created=created_t, content=clean)
-                elif ev.type == 'tool_calls':
+                        content_buffer_chunks.append(clean)
+                elif ev.type == "tool_calls":
                     collected_tool_calls.extend(ev.data)
-
-            # 格式失败反馈（流式）：见过工具标记但没解析出调用 → 明确告知格式，打断瞎猜循环
-            if not collected_tool_calls and saw_marker:
-                yield _build_chunk(msg_id, model, created=created_t,
-                                   content="\n\n[提示] 工具调用格式无法解析、未执行。请只用 <|MiMoML|tool_calls><|MiMoML|invoke name=\"...\"><|MiMoML|parameter name=\"...\"><![CDATA[...]]></|MiMoML|parameter></|MiMoML|invoke></|MiMoML|tool_calls> 格式重新输出一次工具调用；不要用 antml（会被上游拦截），不要尝试其他格式。")
 
             if collected_tool_calls:
                 # 有工具调用 → 不发 content，只发 tool_calls
-                streaming_tc = [{**tc, "index": i} for i, tc in enumerate(collected_tool_calls)]
-                yield _build_chunk(msg_id, model, created=created_t,
-                                   tool_calls=streaming_tc, finish_reason="tool_calls")
+                streaming_tc = [
+                    {**tc, "index": i} for i, tc in enumerate(collected_tool_calls)
+                ]
+                yield _build_chunk(
+                    msg_id,
+                    model,
+                    created=created_t,
+                    tool_calls=streaming_tc,
+                    finish_reason="tool_calls",
+                )
                 yield "data: [DONE]\n\n"
                 if last_usage:
-                    _add_usage(model, last_usage.get("promptTokens", 0), last_usage.get("completionTokens", 0))
-                    _update_session_tokens(account_id, conv_id, last_usage.get("promptTokens", 0))
+                    _add_usage(
+                        model,
+                        last_usage.get("promptTokens", 0),
+                        last_usage.get("completionTokens", 0),
+                    )
+                    _update_session_tokens(
+                        account_id, conv_id, last_usage.get("promptTokens", 0)
+                    )
                 return
 
             # 无工具调用：补发缓冲正文后再发 stop
@@ -926,8 +1095,14 @@ async def _stream_response(
             yield _build_chunk(msg_id, model, created=created_t, finish_reason="stop")
             yield "data: [DONE]\n\n"
             if last_usage:
-                _add_usage(model, last_usage.get("promptTokens", 0), last_usage.get("completionTokens", 0))
-                _update_session_tokens(account_id, conv_id, last_usage.get("promptTokens", 0))
+                _add_usage(
+                    model,
+                    last_usage.get("promptTokens", 0),
+                    last_usage.get("completionTokens", 0),
+                )
+                _update_session_tokens(
+                    account_id, conv_id, last_usage.get("promptTokens", 0)
+                )
 
         else:
             # ═══════════════════════════════════════════════════
@@ -938,9 +1113,13 @@ async def _stream_response(
             last_usage = None
 
             pending_text = ""
-            async for sse_data in stream_chat(
-                client, query, thinking, model, multi_medias,
-                conversation_id=conv_id, reasoning_effort=reasoning_effort,
+            async for sse_data in client.stream_api(
+                query,
+                thinking,
+                model,
+                multi_medias,
+                conversation_id=conv_id,
+                reasoning_effort=reasoning_effort,
             ):
                 if sse_data.get("type") == "usage":
                     last_usage = sse_data
@@ -957,18 +1136,22 @@ async def _stream_response(
                         if idx != -1:
                             safe, keep = _safe_flush(buffer[:idx])
                             if safe:
-                                clean = _clean_response_text(safe)
+                                clean = _clean_stream_segment(safe)
                                 if clean:
-                                    yield _build_chunk(msg_id, model, created=created_t, content=clean)
+                                    yield _build_chunk(
+                                        msg_id, model, created=created_t, content=clean
+                                    )
                             in_think = True
-                            buffer = buffer[idx + len(THINK_OPEN):]
+                            buffer = buffer[idx + len(THINK_OPEN) :]
                             continue
 
                         safe, keep = _safe_flush(buffer)
                         if safe:
-                            clean = _clean_response_text(safe)
+                            clean = _clean_stream_segment(safe)
                             if clean:
-                                yield _build_chunk(msg_id, model, created=created_t, content=clean)
+                                yield _build_chunk(
+                                    msg_id, model, created=created_t, content=clean
+                                )
                         buffer = keep
                         break
                     else:
@@ -976,43 +1159,63 @@ async def _stream_response(
                         if idx != -1:
                             safe, keep = _safe_flush(buffer[:idx])
                             if safe:
-                                yield _build_chunk(msg_id, model, created=created_t, reasoning=safe)
+                                yield _build_chunk(
+                                    msg_id, model, created=created_t, reasoning=safe
+                                )
                             in_think = False
-                            buffer = buffer[idx + len(THINK_CLOSE):]
+                            buffer = buffer[idx + len(THINK_CLOSE) :]
                             continue
 
                         safe, keep = _safe_flush(buffer)
                         if safe:
-                            yield _build_chunk(msg_id, model, created=created_t, reasoning=safe)
+                            yield _build_chunk(
+                                msg_id, model, created=created_t, reasoning=safe
+                            )
                         buffer = keep
                         break
 
             # 发送剩余内容
             if buffer:
-                clean = _clean_response_text(buffer)
+                clean = _clean_stream_segment(buffer)
                 if clean:
                     if in_think:
-                        yield _build_chunk(msg_id, model, created=created_t, reasoning=clean)
+                        yield _build_chunk(
+                            msg_id, model, created=created_t, reasoning=clean
+                        )
                     else:
-                        yield _build_chunk(msg_id, model, created=created_t, content=clean)
+                        yield _build_chunk(
+                            msg_id, model, created=created_t, content=clean
+                        )
 
             yield _build_chunk(msg_id, model, created=created_t, finish_reason="stop")
             yield "data: [DONE]\n\n"
             if last_usage:
-                _add_usage(model, last_usage.get("promptTokens", 0), last_usage.get("completionTokens", 0))
-                _update_session_tokens(account_id, conv_id, last_usage.get("promptTokens", 0))
+                _add_usage(
+                    model,
+                    last_usage.get("promptTokens", 0),
+                    last_usage.get("completionTokens", 0),
+                )
+                _update_session_tokens(
+                    account_id, conv_id, last_usage.get("promptTokens", 0)
+                )
 
     except httpx.ReadTimeout:
         # 连接读取超时 — 发送优雅结束
         yield _build_chunk(msg_id, model, created=created_t, finish_reason="length")
         yield "data: [DONE]\n\n"
     except MimoApiError as e:
-        error_data = {"error": {"message": f"MiMo API {e.status_code}: {e.response_body[:200]}",
-                                "type": "upstream_error", "code": e.status_code}}
+        error_data = {
+            "error": {
+                "message": f"MiMo API {e.status_code}: {e.response_body[:200]}",
+                "type": "upstream_error",
+                "code": e.status_code,
+            }
+        }
         yield f"data: {json.dumps(error_data)}\n\n"
         yield "data: [DONE]\n\n"
     except Exception as e:
         import traceback
+
         tb = traceback.format_exc()
         print(f"=== STREAM ERROR ===\n{tb}")
         yield f"data: {json.dumps({'error': {'message': str(e)}})}\n\n"
@@ -1022,55 +1225,60 @@ async def _stream_response(
 # ─── TTS (语音合成) ──────────────────────────────────────────
 import hashlib as _hashlib
 
-TT_API_BASE = "https://aistudio.xiaomimimo.com"
 
 VOICE_MAP = {
-    "alloy": "冰糖", "echo": "茉莉", "fable": "白桦",
-    "onyx": "苏打", "nova": "Mia", "shimmer": "Chloe",
-}
-
-# 模型发现列表里的短别名：上游 tts/v2/generate 只认规范名，此处归一化
-TTS_MODEL_ALIASES = {
-    "mimo-v2.5-tts-vd": "mimo-v2.5-tts-voicedesign",
-    "mimo-v2.5-tts-vc": "mimo-v2.5-tts-voiceclone",
+    "alloy": "冰糖",
+    "echo": "茉莉",
+    "fable": "白桦",
+    "onyx": "苏打",
+    "nova": "Mia",
+    "shimmer": "Chloe",
 }
 
 
 def _generate_style(speed: float, style_hint: str = "") -> str:
-    """从 OpenAI speed 参数生成 MiMo 风格描述。"""
-    if style_hint:
-        return style_hint
-    if speed < 0.8:
-        return "语速较慢，声音沉稳柔和"
-    if speed > 1.2:
-        return "语速稍快，声音明亮有活力"
-    return "语速正常，声音自然流畅"
+    return generate_tts_style(speed, style_hint)
 
 
 async def _get_tts_account():
     """获取有 TTS 凭证的账号。"""
     accounts = config_manager.config.mimo_accounts
     if not accounts:
-        raise HTTPException(status_code=503, detail={"error": {"message": "no mimo accounts configured"}})
-    for a in accounts:
-        if a.xiaomichatbot_ph and a.service_token and a.user_id:
-            return a
-    raise HTTPException(status_code=503, detail={"error": {"message": "no account with complete TTS credentials"}})
+        raise HTTPException(
+            status_code=503,
+            detail={"error": {"message": "no mimo accounts configured"}},
+        )
+    ready = [
+        a for a in accounts
+        if a.xiaomichatbot_ph and a.service_token and a.user_id
+    ]
+    if ready:
+        valid = [a for a in ready if a.is_valid]
+        return (valid or ready)[0]
+    raise HTTPException(
+        status_code=503,
+        detail={"error": {"message": "no account with complete TTS credentials"}},
+    )
 
 
 async def _tts_generate(
-    model: str, text: str, voice_name: str,
-    style_hint: str, speed: float, acct,
+    model: str,
+    text: str,
+    voice_name: str,
+    style_hint: str,
+    speed: float,
+    acct,
 ) -> bytes:
-    """执行 TTS 全流程：创建对话 -> 提交任务 -> 轮询 -> 下载音频。"""
-    model = TTS_MODEL_ALIASES.get(model, model)
     if model.endswith("-voicedesign"):
         user_content = style_hint or "生成一个自然流畅的声音"
         audio_config = {"format": "wav"}
     elif model.endswith("-voiceclone"):
         user_content = ""
         if not voice_name or voice_name == "alloy" or "," not in str(voice_name):
-            raise HTTPException(status_code=400, detail={"error": {"message": "voiceclone requires voice=data:audio/...;base64,..."}})
+            raise HTTPException(
+                status_code=400,
+                detail={"error": {"message": "voiceclone requires voice=data:audio/...;base64,..."}},
+            )
         mime_type = "audio/wav"
         if ";" in voice_name:
             mime_part = voice_name.split(";")[0].replace("data:", "", 1)
@@ -1078,81 +1286,48 @@ async def _tts_generate(
                 mime_type = mime_part
         uploaded = await upload_media_to_mimo(voice_name, mime_type, acct, model="mimo-v2.5")
         if not uploaded or not uploaded.get("fileUrl"):
-            raise HTTPException(status_code=502, detail={"error": {"message": "voiceclone audio upload failed"}})
+            raise HTTPException(502, detail={"error": {"message": "voiceclone audio upload failed"}})
         audio_config = {"format": "wav", "voice": uploaded["fileUrl"]}
     else:
         mimo_voice = VOICE_MAP.get(voice_name, voice_name)
         user_content = _generate_style(speed, style_hint)
         audio_config = {"format": "wav", "voice": mimo_voice}
 
-    ph = acct.xiaomichatbot_ph
     conversation_id = uuid.uuid4().hex[:32]
     msg_id = uuid.uuid4().hex[:32]
-    cookies = {"serviceToken": acct.service_token, "userId": acct.user_id, "xiaomichatbot_ph": ph}
-    base_headers = {"Content-Type": "application/json"}
-
-    async with httpx.AsyncClient(timeout=300) as client:
-        sr = await client.post(
-            f"{TT_API_BASE}/open-apis/chat/conversation/save",
-            params={"xiaomichatbot_ph": ph},
-            json={"conversationId": conversation_id, "title": "新对话", "type": "tts"},
-            headers=base_headers,
-            cookies=cookies,
+    client = MimoClient(acct)
+    try:
+        await client.save_conversation(conversation_id, "新对话", "tts")
+    except Exception:
+        raise HTTPException(502, detail={"error": {"message": "TTS conversation create failed"}})
+    try:
+        task_id = await client.tts_generate(
+            conversation_id, msg_id, user_content, text, audio_config, model
         )
-        if sr.status_code != 200 or sr.json().get("code") != 0:
-            raise HTTPException(status_code=502, detail={"error": {"message": "TTS conversation create failed"}})
-
-        r = await client.post(
-            f"{TT_API_BASE}/open-apis/tts/v2/generate",
-            params={"xiaomichatbot_ph": ph},
-            json={
-                "conversationId": conversation_id,
-                "msgId": msg_id,
-                "content": {
-                    "messages": [
-                        {"role": "user", "content": user_content},
-                        {"role": "assistant", "content": text},
-                    ],
-                    "audio": audio_config,
-                },
-                "modelConfig": {"modelCode": model, "scene": "BRIEF_DESCRIPTION"},
-            },
-            headers=base_headers,
-            cookies=cookies,
+    except MimoApiError as e:
+        raise HTTPException(
+            502, detail={"error": {"message": f"TTS generate error: {e.message}"}}
         )
-        if r.status_code != 200:
-            raise HTTPException(status_code=502, detail={"error": {"message": f"TTS generate failed: {r.status_code}"}})
-        rdata = r.json()
-        if rdata.get("code") != 0:
-            raise HTTPException(status_code=502, detail={"error": {"message": f"TTS generate error: {rdata.get('msg', 'unknown')}"}})
-        task_id = rdata["data"]["taskId"]
-
-        for _ in range(180):
-            await asyncio.sleep(1)
-            sr = await client.get(
-                f"{TT_API_BASE}/open-apis/tts/generateStatus",
-                params={"xiaomichatbot_ph": ph, "taskId": task_id},
-                headers=base_headers,
-                cookies=cookies,
-            )
-            if sr.status_code != 200:
-                continue
-            sdata = sr.json()
-            if sdata.get("code") != 0:
-                continue
-            status = sdata["data"].get("status")
-            if status == "success":
-                audio_url = sdata["data"]["audioUrl"]
-                break
-            elif status == "failed":
-                raise HTTPException(status_code=502, detail={"error": {"message": "TTS generation failed"}})
-        else:
-            raise HTTPException(status_code=504, detail={"error": {"message": "TTS generation timed out"}})
-
-        ar = await client.get(audio_url)
-        if ar.status_code not in (200, 206):
-            raise HTTPException(status_code=502, detail={"error": {"message": "TTS audio download failed"}})
-        return ar.content
+    audio_url = ""
+    for _ in range(180):
+        await asyncio.sleep(1)
+        try:
+            st = await client.tts_status(task_id)
+        except Exception:
+            continue
+        status = st.get("status")
+        if status == "success":
+            audio_url = st.get("audio_url") or ""
+            break
+        if status == "failed":
+            raise HTTPException(502, detail={"error": {"message": "TTS generation failed"}})
+    if not audio_url:
+        raise HTTPException(504, detail={"error": {"message": "TTS generation timed out"}})
+    async with httpx.AsyncClient(timeout=120) as hc:
+        ar = await hc.get(audio_url)
+    if ar.status_code not in (200, 206):
+        raise HTTPException(502, detail={"error": {"message": "TTS audio download failed"}})
+    return ar.content
 
 
 @router.post("/v1/audio/speech")
@@ -1164,12 +1339,16 @@ async def tts_speech(
     """OpenAI 兼容 TTS 接口 — POST /v1/audio/speech"""
     api_key = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
     if not validate_api_key(api_key):
-        raise HTTPException(status_code=401, detail={"error": {"message": "invalid api key"}})
+        raise HTTPException(
+            status_code=401, detail={"error": {"message": "invalid api key"}}
+        )
 
     body = await request.json()
     text = body.get("input", "")
     if not text:
-        raise HTTPException(status_code=400, detail={"error": {"message": "input is required"}})
+        raise HTTPException(
+            status_code=400, detail={"error": {"message": "input is required"}}
+        )
 
     model = body.get("model", "mimo-v2.5-tts")
     voice_name = body.get("voice", "alloy")
@@ -1191,101 +1370,45 @@ async def tts_speech(
 
 
 async def _asr_upload_audio(audio_bytes: bytes, filename: str, acct) -> str:
-    """上传音频到小米存储，返回 resourceUrl。"""
-    md5 = _hashlib.md5(audio_bytes).hexdigest()
-    ph = acct.xiaomichatbot_ph
-    cookies = {"serviceToken": acct.service_token, "userId": acct.user_id, "xiaomichatbot_ph": ph}
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0",
-        "Referer": "https://aistudio.xiaomimimo.com/",
-        "Origin": "https://aistudio.xiaomimimo.com",
-    }
-
-    async with httpx.AsyncClient(timeout=60) as client:
-        info_res = await client.post(
-            f"{TT_API_BASE}/open-apis/resource/genUploadInfo",
-            params={"xiaomichatbot_ph": ph},
-            json={"fileName": filename},
-            headers=headers,
-            cookies=cookies,
-        )
-        info_data = info_res.json()
-        if info_data.get("code") != 0 or not info_data.get("data"):
-            raise HTTPException(status_code=502, detail={"error": {"message": f"ASR upload info failed: {info_data}"}})
-
-        upload_url = info_data["data"]["uploadUrl"]
-        resource_url = info_data["data"]["resourceUrl"]
-
-        put_headers = {"Content-Type": "application/octet-stream"}
-        put_res = await client.put(upload_url, content=audio_bytes, headers=put_headers)
-        if put_res.status_code != 200:
-            raise HTTPException(status_code=502, detail={"error": {"message": f"ASR upload PUT failed: {put_res.status_code}"}})
-
-        return resource_url
+    md5 = md5_hex(audio_bytes)
+    client = MimoClient(acct)
+    try:
+        info = await client.gen_upload_info(filename, md5)
+    except Exception as e:
+        raise HTTPException(502, detail={"error": {"message": f"ASR upload info failed: {e}"}})
+    async with httpx.AsyncClient(timeout=60) as hc:
+        put = await hc.put(info["uploadUrl"], content=audio_bytes, headers=build_put_headers(md5))
+    if put.status_code != 200:
+        raise HTTPException(502, detail={"error": {"message": f"ASR upload PUT failed: {put.status_code}"}})
+    return info["resourceUrl"]
 
 
-async def _asr_recognize(audio_url: str, language: str, acct) -> str:
-    """调用 MiMo ASR 识别，返回识别文本。"""
-    ph = acct.xiaomichatbot_ph
+async def _asr_recognize(audio_url: str, language: str, acct, model_code: str = "mimo-v2.5-asr") -> str:
     conversation_id = uuid.uuid4().hex[:32]
     msg_id = uuid.uuid4().hex[:32]
-    cookies = {"serviceToken": acct.service_token, "userId": acct.user_id, "xiaomichatbot_ph": ph}
-    base_headers = {"Content-Type": "application/json"}
-
-    async with httpx.AsyncClient(timeout=120) as client:
-        # 先创建对话
-        sr = await client.post(
-            f"{TT_API_BASE}/open-apis/chat/conversation/save",
-            params={"xiaomichatbot_ph": ph},
-            json={"conversationId": conversation_id, "title": "ASR", "type": "asr"},
-            headers=base_headers,
-            cookies=cookies,
+    client = MimoClient(acct)
+    try:
+        await client.save_conversation(conversation_id, "ASR", "asr")
+    except Exception:
+        raise HTTPException(502, detail={"error": {"message": "ASR conversation create failed"}})
+    try:
+        task_id = await client.asr_recognize(
+            conversation_id, msg_id, audio_url, language, model_code
         )
-        if sr.status_code != 200 or sr.json().get("code") != 0:
-            raise HTTPException(status_code=502, detail={"error": {"message": "ASR conversation create failed"}})
-
-        r = await client.post(
-            f"{TT_API_BASE}/open-apis/asr/recognize",
-            params={"xiaomichatbot_ph": ph},
-            json={
-                "conversationId": conversation_id,
-                "msgId": msg_id,
-                "audioUrl": audio_url,
-                "language": language,
-                "modelConfig": {"modelCode": "mimo-v2.5-asr"},
-            },
-            headers=base_headers,
-            cookies=cookies,
-        )
-        if r.status_code != 200:
-            raise HTTPException(status_code=502, detail={"error": {"message": f"ASR recognize failed: {r.status_code}"}})
-        rdata = r.json()
-        if rdata.get("code") != 0:
-            raise HTTPException(status_code=502, detail={"error": {"message": f"ASR recognize error: {rdata.get('msg', 'unknown')}"}})
-        task_id = rdata["data"]["taskId"]
-
-        for _ in range(60):
-            await asyncio.sleep(1)
-            sr = await client.get(
-                f"{TT_API_BASE}/open-apis/asr/recognizeStatus",
-                params={"xiaomichatbot_ph": ph, "taskId": task_id},
-                headers=base_headers,
-                cookies=cookies,
-            )
-            if sr.status_code != 200:
-                continue
-            sdata = sr.json()
-            if sdata.get("code") != 0:
-                continue
-            data = sdata.get("data", {})
-            status = data.get("status")
-            if status == "success":
-                return data.get("text", "")
-            elif status == "failed":
-                raise HTTPException(status_code=502, detail={"error": {"message": "ASR recognition failed"}})
-
-        raise HTTPException(status_code=504, detail={"error": {"message": "ASR recognition timed out"}})
+    except MimoApiError as e:
+        raise HTTPException(502, detail={"error": {"message": f"ASR recognize error: {e.message}"}})
+    for _ in range(60):
+        await asyncio.sleep(1)
+        try:
+            st = await client.asr_status(task_id)
+        except Exception:
+            continue
+        status = st.get("status")
+        if status == "success":
+            return st.get("text") or ""
+        if status == "failed":
+            raise HTTPException(502, detail={"error": {"message": "ASR recognition failed"}})
+    raise HTTPException(504, detail={"error": {"message": "ASR recognition timed out"}})
 
 
 @router.post("/v1/audio/transcriptions")
@@ -1304,16 +1427,22 @@ async def asr_transcriptions(
     """
     api_key = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
     if not validate_api_key(api_key):
-        raise HTTPException(status_code=401, detail={"error": {"message": "invalid api key"}})
+        raise HTTPException(
+            status_code=401, detail={"error": {"message": "invalid api key"}}
+        )
 
     form = await request.form()
     file = form.get("file")
     if not file:
-        raise HTTPException(status_code=400, detail={"error": {"message": "file is required"}})
+        raise HTTPException(
+            status_code=400, detail={"error": {"message": "file is required"}}
+        )
 
     audio_bytes = await file.read()
     if not audio_bytes:
-        raise HTTPException(status_code=400, detail={"error": {"message": "empty audio file"}})
+        raise HTTPException(
+            status_code=400, detail={"error": {"message": "empty audio file"}}
+        )
 
     filename = getattr(file, "filename", "audio.mp3") or "audio.mp3"
     language = form.get("language", "auto")
@@ -1321,7 +1450,8 @@ async def asr_transcriptions(
 
     acct = await _get_tts_account()
     audio_url = await _asr_upload_audio(audio_bytes, filename, acct)
-    text = await _asr_recognize(audio_url, language, acct)
+    asr_model = form.get("model") or "mimo-v2.5-asr"
+    text = await _asr_recognize(audio_url, language, acct, asr_model)
 
     if response_format == "text":
         return Response(content=text, media_type="text/plain")
@@ -1331,13 +1461,17 @@ async def asr_transcriptions(
 # ─── 管理页面 ─────────────────────────────────────────────────
 
 from pathlib import Path as _Path
-_ADMIN_HTML = (_Path(__file__).parent.parent / "web" / "index.html").read_text(encoding="utf-8")
+
+_ADMIN_HTML = (_Path(__file__).parent.parent / "web" / "index.html").read_text(
+    encoding="utf-8"
+)
 
 
 @router.get("/admin")
 @router.get("/")
 async def admin_page(username: str = Depends(verify_admin)):
     from starlette.responses import HTMLResponse
+
     return HTMLResponse(_ADMIN_HTML)
 
 
@@ -1353,13 +1487,15 @@ async def list_accounts(username: str = Depends(verify_admin)):
     for acc in config_manager.config.mimo_accounts:
         token = acc.service_token
         masked = token[:16] + "..." + token[-6:] if len(token) > 22 else "***"
-        accounts.append({
-            "user_id": acc.user_id,
-            "token_masked": masked,
-            "is_valid": acc.is_valid,
-            "login_time": acc.login_time,
-            "last_test": acc.last_test,
-        })
+        accounts.append(
+            {
+                "user_id": acc.user_id,
+                "token_masked": masked,
+                "is_valid": acc.is_valid,
+                "login_time": acc.login_time,
+                "last_test": acc.last_test,
+            }
+        )
     return {"accounts": accounts}
 
 
@@ -1369,15 +1505,17 @@ async def import_cookie(request: Request, username: str = Depends(verify_admin))
         data = await request.json()
     except Exception:
         raise HTTPException(400, "invalid json")
-
-    st = (data.get("serviceToken") or "").strip()
-    uid = (data.get("userId") or "").strip()
-    ph = (data.get("xiaomichatbot_ph") or "").strip()
-
+    fields = parse_account_input(data) or {}
+    st = (fields.get("service_token") or "").strip()
+    uid = (fields.get("user_id") or "").strip()
+    ph = (fields.get("xiaomichatbot_ph") or "").strip()
     if not st or not uid or not ph:
-        return {"ok": False, "error": "缺少必要字段 (serviceToken, userId, xiaomichatbot_ph)"}
-
-    return await _validate_and_save(st, uid, ph)
+        return {
+            "ok": False,
+            "error": "缺少必要字段 (mimo-mi-st_serviceToken/serviceToken, userId, mimo-mi-st_ph/xiaomichatbot_ph); 支持字段/cookie 字符串/cURL",
+        }
+    skip_probe = bool(data.get("skip_probe") or data.get("offline")) if isinstance(data, dict) else False
+    return await _validate_and_save(st, uid, ph, probe=not skip_probe)
 
 
 @router.post("/api/account/import-curl")
@@ -1386,70 +1524,84 @@ async def import_curl(request: Request, username: str = Depends(verify_admin)):
         data = await request.json()
     except Exception:
         raise HTTPException(400, "invalid json")
-
-    curl = (data.get("curl") or "").strip()
+    curl = (data.get("curl") or data.get("cookie") or data.get("cookies") or "").strip()
     if not curl:
-        return {"ok": False, "error": "请提供 cURL 命令"}
-
-    cookie_match = _re.search(r"(?:-b|--cookie)\s+'([^']+)'", curl)
-    if not cookie_match:
-        cookie_match = _re.search(r"-H\s+'Cookie:\s*([^']+)'", curl)
-    if not cookie_match:
-        return {"ok": False, "error": "未从 cURL 中找到 Cookie"}
-
-    cookies = cookie_match.group(1)
-    st_m = _re.search(r'serviceToken="?([^";\s]+)', cookies)
-    uid_m = _re.search(r'userId=(\d+)', cookies)
-    ph_m = _re.search(r'xiaomichatbot_ph="?([^";\s]+)', cookies)
-
-    if not st_m or not uid_m or not ph_m:
-        return {"ok": False, "error": "未从 Cookie 中提取到 serviceToken/userId/xiaomichatbot_ph"}
-
-    return await _validate_and_save(st_m.group(1), uid_m.group(1), ph_m.group(1))
+        return {"ok": False, "error": "请提供 cURL 命令或 Cookie"}
+    fields = parse_account_input(curl) or {}
+    st = (fields.get("service_token") or "").strip()
+    uid = (fields.get("user_id") or "").strip()
+    ph = (fields.get("xiaomichatbot_ph") or "").strip()
+    if not st or not uid or not ph:
+        return {
+            "ok": False,
+            "error": "未从输入解析到 mimo-mi-st_serviceToken/serviceToken、userId、mimo-mi-st_ph/xiaomichatbot_ph",
+        }
+    skip_probe = bool(data.get("skip_probe") or data.get("offline")) if isinstance(data, dict) else False
+    return await _validate_and_save(st, uid, ph, probe=not skip_probe)
 
 
 async def _probe_account(client) -> str:
     """无残留探活：临时会话发一条最小消息，成功后立刻删掉该会话。"""
     probe_conv = uuid.uuid4().hex[:32]
-    content, _, _, _ = await client.call_api("hi", False, conversation_id=probe_conv)
+    content, _, _, _ = await client.call_api("hi", False, model="mimo-v2.6-flash", conversation_id=probe_conv)
     try:
         await client.delete_conversations([probe_conv])
     except Exception:
         pass  # 删除失败不影响探活结论
-    return content or ""
+    txt = (content or "").strip()
+    if not txt or "平台升级" in txt or "刷新页面" in txt:
+        from .mimo_client import MimoApiError
+        raise MimoApiError(502, txt or "empty probe response")
+    return txt
 
 
-async def _validate_and_save(service_token: str, user_id: str, xiaomichatbot_ph: str):
-    from .mimo_client import MimoClient, MimoApiError, stream_chat
+async def _validate_and_save(service_token: str, user_id: str, xiaomichatbot_ph: str, probe: bool = True):
+    from .mimo_client import MimoClient, MimoApiError
 
-    account = MimoAccount(service_token=service_token, user_id=user_id, xiaomichatbot_ph=xiaomichatbot_ph)
+    account = MimoAccount(
+        service_token=service_token, user_id=user_id, xiaomichatbot_ph=xiaomichatbot_ph
+    )
     client = MimoClient(account)
-
+    content = ""
     try:
-        content = await _probe_account(client)
+        if probe:
+            content = await _probe_account(client)
         now = _dt.now().strftime("%m-%d %H:%M")
-
         existing = False
         for i, acc in enumerate(config_manager.config.mimo_accounts):
             if acc.user_id == user_id:
                 config_manager.config.mimo_accounts[i] = MimoAccount(
-                    service_token=service_token, user_id=user_id,
+                    service_token=service_token,
+                    user_id=user_id,
                     xiaomichatbot_ph=xiaomichatbot_ph,
-                    login_time=now, is_valid=True,
+                    login_time=now,
+                    is_valid=True,
                 )
                 existing = True
                 break
         if not existing:
-            config_manager.config.mimo_accounts.append(MimoAccount(
-                service_token=service_token, user_id=user_id,
-                xiaomichatbot_ph=xiaomichatbot_ph,
-                login_time=now, is_valid=True,
-            ))
+            config_manager.config.mimo_accounts.append(
+                MimoAccount(
+                    service_token=service_token,
+                    user_id=user_id,
+                    xiaomichatbot_ph=xiaomichatbot_ph,
+                    login_time=now,
+                    is_valid=True,
+                )
+            )
         config_manager.save()
-        return {"ok": True, "user_id": user_id, "response": content[:100]}
-
+        return {
+            "ok": True,
+            "user_id": user_id,
+            "probed": bool(probe),
+            "is_valid": True,
+            "response": (content[:100] if probe else "offline-parsed"),
+        }
     except MimoApiError as e:
-        return {"ok": False, "error": f"验证失败 (HTTP {e.status_code}): {e.response_body[:100]}"}
+        return {
+            "ok": False,
+            "error": f"验证失败 (HTTP {e.status_code}): {e.response_body[:100]}",
+        }
     except Exception as e:
         return {"ok": False, "error": f"验证失败: {str(e)[:100]}"}
 
@@ -1470,7 +1622,8 @@ async def test_account(idx: int, username: str = Depends(verify_admin)):
     if idx < 0 or idx >= len(accounts):
         raise HTTPException(404, "account not found")
 
-    from .mimo_client import MimoClient, MimoApiError, stream_chat
+    from .mimo_client import MimoClient, MimoApiError
+
     acc = accounts[idx]
     client = MimoClient(acc)
 
@@ -1493,6 +1646,7 @@ async def test_account(idx: int, username: str = Depends(verify_admin)):
 
 # ─── 旧版管理接口（保留兼容） ────────────────────────────────
 
+
 @router.get("/api/config")
 async def get_config(username: str = Depends(verify_admin)):
     return config_manager.get_config()
@@ -1509,7 +1663,9 @@ async def update_config(request: Request, username: str = Depends(verify_admin))
 
 
 @router.post("/api/parse-curl")
-async def parse_curl_command(request: ParseCurlRequest, username: str = Depends(verify_admin)):
+async def parse_curl_command(
+    request: ParseCurlRequest, username: str = Depends(verify_admin)
+):
     account = parse_curl(request.curl)
     if not account:
         raise HTTPException(status_code=400, detail={"error": "parse failed"})
@@ -1517,12 +1673,14 @@ async def parse_curl_command(request: ParseCurlRequest, username: str = Depends(
 
 
 @router.post("/api/test-account")
-async def test_account_endpoint(request: TestAccountRequest, username: str = Depends(verify_admin)):
+async def test_account_endpoint(
+    request: TestAccountRequest, username: str = Depends(verify_admin)
+):
     try:
         account = MimoAccount(
             service_token=request.service_token,
             user_id=request.user_id,
-            xiaomichatbot_ph=request.xiaomichatbot_ph
+            xiaomichatbot_ph=request.xiaomichatbot_ph,
         )
         client = MimoClient(account)
         content, _, _, _ = await client.call_api("hi", False)
@@ -1532,6 +1690,7 @@ async def test_account_endpoint(request: TestAccountRequest, username: str = Dep
 
 
 # ─── 用量统计 API ─────────────────────────────────────────────
+
 
 @router.get("/api/usage")
 async def usage_stats(username: str = Depends(verify_admin)):
@@ -1579,17 +1738,21 @@ async def manual_cleanup(username: str = Depends(verify_admin)):
                     print(f"[Cleanup] Deleted: {conv_id[:12]}...")
 
         print(f"[Cleanup] Done: {deleted}/{len(expired)} deleted")
-        return {"ok": True, "msg": f"清理完成: {deleted}/{len(expired)}", "deleted": deleted}
+        return {
+            "ok": True,
+            "msg": f"清理完成: {deleted}/{len(expired)}",
+            "deleted": deleted,
+        }
     except Exception as e:
         return {"ok": False, "msg": str(e)}
 
 
 # ─── 模型列表（免鉴权，供管理页面使用） ───────────────────────
 
-@router.get("/api/models")
-async def admin_models():
-    """返回可用模型列表（无鉴权，仅供管理页面动态加载）。"""
-    return {"models": get_models_list()}
+
+# /api/models 已删除（2026-10-09）：无鉴权+grep 全仓 0 消费方（专家团证据在案），
+# 回滚=*.bak 中恢复该 4 行路由。
+
 # ═══════════════════════════════════════════════════════════════
 # OpenAI Responses API 兼容层
 # 追加到 admin_models() 函数之后
@@ -1603,6 +1766,7 @@ THINK_CLOSE = "</think>"
 _RESPONSE_TERMINAL_STATUSES = {"completed", "failed", "incomplete", "cancelled"}
 
 # ─── 辅助函数 ─────────────────────────────────────────────────
+
 
 def _gen_response_id() -> str:
     """生成响应ID：resp_ + uuid4 hex[:32]"""
@@ -1647,11 +1811,13 @@ def _response_text_item(text: str, item_id: str | None = None) -> dict:
         "type": "message",
         "status": "completed",
         "role": "assistant",
-        "content": [{
-            "type": "output_text",
-            "text": text or "",
-            "annotations": [],
-        }],
+        "content": [
+            {
+                "type": "output_text",
+                "text": text or "",
+                "annotations": [],
+            }
+        ],
     }
 
 
@@ -1660,10 +1826,12 @@ def _response_reasoning_item(summary_text: str, item_id: str | None = None) -> d
     return {
         "id": item_id or f"rs_{uuid.uuid4().hex[:24]}",
         "type": "reasoning",
-        "summary": [{
-            "type": "summary_text",
-            "text": summary_text or "",
-        }],
+        "summary": [
+            {
+                "type": "summary_text",
+                "text": summary_text or "",
+            }
+        ],
     }
 
 
@@ -1681,8 +1849,11 @@ def _response_function_call_item(tool_call: dict, call_id: str | None = None) ->
 
 
 def _make_response_object(
-    response_id: str, model: str, status: str,
-    items: list, usage: dict | None,
+    response_id: str,
+    model: str,
+    status: str,
+    items: list,
+    usage: dict | None,
     incomplete_details: dict | None = None,
 ) -> dict:
     """构建完整的 Response 对象字典。"""
@@ -1696,7 +1867,9 @@ def _make_response_object(
     usage_obj = None
     if usage:
         input_tok = usage.get("prompt_tokens") or usage.get("promptTokens") or 0
-        output_tok = usage.get("completion_tokens") or usage.get("completionTokens") or 0
+        output_tok = (
+            usage.get("completion_tokens") or usage.get("completionTokens") or 0
+        )
         total_tok = usage.get("total_tokens") or (input_tok + output_tok)
         usage_obj = {
             "input_tokens": int(input_tok),
@@ -1762,25 +1935,38 @@ def _convert_response_input_to_messages(input_data) -> list[dict]:
                     elif ptype == "input_image":
                         image_url = part.get("image_url") or part.get("url") or ""
                         if image_url:
-                            parts.append({"type": "image_url", "image_url": {"url": image_url}})
+                            parts.append(
+                                {"type": "image_url", "image_url": {"url": image_url}}
+                            )
                     elif ptype == "input_file":
-                        parts.append({
-                            "type": "file",
-                            "file": {
-                                "filename": part.get("filename") or "file.txt",
-                                "file_data": part.get("file_data") or part.get("data") or "",
+                        parts.append(
+                            {
+                                "type": "file",
+                                "file": {
+                                    "filename": part.get("filename") or "file.txt",
+                                    "file_data": part.get("file_data")
+                                    or part.get("data")
+                                    or "",
+                                },
                             }
-                        })
+                        )
                     elif ptype == "function_call" and role == "assistant":
-                        assistant_tool_calls.append({
-                            "id": part.get("call_id") or part.get("id") or f"call_{uuid.uuid4().hex[:24]}",
-                            "type": "function",
-                            "function": {
-                                "name": part.get("name", ""),
-                                "arguments": part.get("arguments", "{}") if isinstance(part.get("arguments", "{}"), str)
-                                else json.dumps(part.get("arguments", {}), ensure_ascii=False),
+                        assistant_tool_calls.append(
+                            {
+                                "id": part.get("call_id")
+                                or part.get("id")
+                                or f"call_{uuid.uuid4().hex[:24]}",
+                                "type": "function",
+                                "function": {
+                                    "name": part.get("name", ""),
+                                    "arguments": part.get("arguments", "{}")
+                                    if isinstance(part.get("arguments", "{}"), str)
+                                    else json.dumps(
+                                        part.get("arguments", {}), ensure_ascii=False
+                                    ),
+                                },
                             }
-                        })
+                        )
                 msg = {"role": role, "content": parts if parts else ""}
                 if assistant_tool_calls:
                     msg["tool_calls"] = assistant_tool_calls
@@ -1790,15 +1976,22 @@ def _convert_response_input_to_messages(input_data) -> list[dict]:
             else:
                 msg = {"role": role, "content": content}
                 if role == "assistant" and item_type == "function_call":
-                    msg["tool_calls"] = [{
-                        "id": item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:24]}",
-                        "type": "function",
-                        "function": {
-                            "name": item.get("name", ""),
-                            "arguments": item.get("arguments", "{}") if isinstance(item.get("arguments", "{}"), str)
-                            else json.dumps(item.get("arguments", {}), ensure_ascii=False),
+                    msg["tool_calls"] = [
+                        {
+                            "id": item.get("call_id")
+                            or item.get("id")
+                            or f"call_{uuid.uuid4().hex[:24]}",
+                            "type": "function",
+                            "function": {
+                                "name": item.get("name", ""),
+                                "arguments": item.get("arguments", "{}")
+                                if isinstance(item.get("arguments", "{}"), str)
+                                else json.dumps(
+                                    item.get("arguments", {}), ensure_ascii=False
+                                ),
+                            },
                         }
-                    }]
+                    ]
                     if content in ("", None):
                         msg["content"] = None
                 messages.append(msg)
@@ -1819,25 +2012,38 @@ def _convert_response_input_to_messages(input_data) -> list[dict]:
                     elif ptype == "input_image":
                         image_url = part.get("image_url") or part.get("url") or ""
                         if image_url:
-                            parts.append({"type": "image_url", "image_url": {"url": image_url}})
+                            parts.append(
+                                {"type": "image_url", "image_url": {"url": image_url}}
+                            )
                     elif ptype == "input_file":
-                        parts.append({
-                            "type": "file",
-                            "file": {
-                                "filename": part.get("filename") or "file.txt",
-                                "file_data": part.get("file_data") or part.get("data") or "",
+                        parts.append(
+                            {
+                                "type": "file",
+                                "file": {
+                                    "filename": part.get("filename") or "file.txt",
+                                    "file_data": part.get("file_data")
+                                    or part.get("data")
+                                    or "",
+                                },
                             }
-                        })
+                        )
                     elif ptype == "function_call" and role == "assistant":
-                        assistant_tool_calls.append({
-                            "id": part.get("call_id") or part.get("id") or f"call_{uuid.uuid4().hex[:24]}",
-                            "type": "function",
-                            "function": {
-                                "name": part.get("name", ""),
-                                "arguments": part.get("arguments", "{}") if isinstance(part.get("arguments", "{}"), str)
-                                else json.dumps(part.get("arguments", {}), ensure_ascii=False),
+                        assistant_tool_calls.append(
+                            {
+                                "id": part.get("call_id")
+                                or part.get("id")
+                                or f"call_{uuid.uuid4().hex[:24]}",
+                                "type": "function",
+                                "function": {
+                                    "name": part.get("name", ""),
+                                    "arguments": part.get("arguments", "{}")
+                                    if isinstance(part.get("arguments", "{}"), str)
+                                    else json.dumps(
+                                        part.get("arguments", {}), ensure_ascii=False
+                                    ),
+                                },
                             }
-                        })
+                        )
             msg = {"role": role, "content": parts if parts else ""}
             if assistant_tool_calls:
                 msg["tool_calls"] = assistant_tool_calls
@@ -1864,7 +2070,9 @@ def _convert_response_input_to_messages(input_data) -> list[dict]:
     return messages
 
 
-def _normalize_structured_output_text(output_text: str, text_config: dict | None) -> str:
+def _normalize_structured_output_text(
+    output_text: str, text_config: dict | None
+) -> str:
     """对 structured output (json_object/json_schema) 规范化输出文本。"""
     if not output_text or not isinstance(text_config, dict):
         return output_text
@@ -1880,13 +2088,15 @@ def _normalize_structured_output_text(output_text: str, text_config: dict | None
     if candidate.startswith("```"):
         candidate = re.sub(r"^```(?:json)?\s*", "", candidate, flags=re.IGNORECASE)
         candidate = re.sub(r"\s*```$", "", candidate)
-    start_candidates = [i for i in (candidate.find("{"), candidate.find("[")) if i != -1]
+    start_candidates = [
+        i for i in (candidate.find("{"), candidate.find("[")) if i != -1
+    ]
     if start_candidates:
         start = min(start_candidates)
         end_candidates = [candidate.rfind("}"), candidate.rfind("]")]
         end = max(end_candidates)
         if end > start:
-            candidate = candidate[start:end + 1]
+            candidate = candidate[start : end + 1]
     try:
         parsed = json.loads(candidate)
         return json.dumps(parsed, ensure_ascii=False)
@@ -1895,6 +2105,7 @@ def _normalize_structured_output_text(output_text: str, text_config: dict | None
 
 
 # ─── Token 计数辅助 ──────────────────────────────────────────
+
 
 def _count_response_input_tokens(
     input_value,
@@ -1925,9 +2136,23 @@ def _count_tokens(text: str) -> int:
 def _build_response_usage(usage: dict | None) -> dict:
     """将 MiMo usage 转换为 Responses API usage 格式。"""
     usage = usage or {}
-    input_tokens = int(usage.get("promptTokens", 0) or usage.get("prompt_tokens", 0) or usage.get("input_tokens", 0) or 0)
-    output_tokens = int(usage.get("completionTokens", 0) or usage.get("completion_tokens", 0) or usage.get("output_tokens", 0) or 0)
-    total_tokens = int(usage.get("total_tokens", 0) or usage.get("totalTokens", 0) or (input_tokens + output_tokens))
+    input_tokens = int(
+        usage.get("promptTokens", 0)
+        or usage.get("prompt_tokens", 0)
+        or usage.get("input_tokens", 0)
+        or 0
+    )
+    output_tokens = int(
+        usage.get("completionTokens", 0)
+        or usage.get("completion_tokens", 0)
+        or usage.get("output_tokens", 0)
+        or 0
+    )
+    total_tokens = int(
+        usage.get("total_tokens", 0)
+        or usage.get("totalTokens", 0)
+        or (input_tokens + output_tokens)
+    )
     return {
         "input_tokens": input_tokens,
         "input_tokens_details": {"cached_tokens": 0},
@@ -1979,6 +2204,287 @@ def _sse_json(obj: dict) -> str:
 
 # ─── 核心函数：非流式 ────────────────────────────────────────
 
+
+_CANNED_ERR = (
+    (429, "server_error", "服务器繁忙，请稍后再试"),
+    (
+        413,
+        "invalid_request_error",
+        "抱歉，您发送的文本超长啦！建议您适当简化内容，或者分段发送。感谢您的理解",
+    ),
+    (413, "invalid_request_error", "text is too long"),
+    (413, "invalid_request_error", "query is too long"),
+)
+
+# 网关自注入的进度提示 chunk：直接放行，不参与罐头判定
+# （否则首条提示就把关口推成 live，随后到达的罐头正文被当正常内容透传）
+_GATE_NEUTRAL_HINTS = {
+    "正在压缩上下文，请稍候...",
+    "正在裁剪上下文，请稍候...",
+    "处理完成，正在生成回复...",
+}
+
+
+def _norm_canned(s: str) -> str:
+    return s.strip().rstrip("。.！!？?~… \t").strip()
+
+
+def _canned_state(acc: str):
+    """罐头文本状态机：正常回复首个字符即发散(live)，零延迟放行。
+
+    返回 (state, http, typ)：
+      empty 无内容 | live 已发散(正常) | hit 与罐头完全一致 |
+      hold 仍是某罐头串的前缀(流式进行中/被截断)
+    """
+    a = _norm_canned(acc)
+    if not a:
+        return "empty", None, None
+    hold_http = None
+    for http, typ, c in _CANNED_ERR:
+        cn = _norm_canned(c)
+        if a == cn:
+            return "hit", http, typ
+        if cn.startswith(a):
+            hold_http = http
+    if hold_http is not None:
+        return "hold", hold_http, None
+    return "live", None, None
+
+
+def _raise_if_error_content(content, model=None, account=None) -> None:
+    """非流式：把上游以 200+content 返回的罐头错误转成真 HTTP 错误（429/413）。
+
+    归因日志（[CannedErr] 行）+ Retry-After 头：429/413 此前在 journal 无任何
+    account/model/chars 字段，爆量时无法归因（2026-10-09 核查缺口）。
+    """
+    if not content:
+        return
+    state, http, typ = _canned_state(content)
+    if state in ("hit", "hold"):
+        typ = typ or ("server_error" if http == 429 else "invalid_request_error")
+        label = "upstream busy" if http == 429 else "input too long"
+        print(
+            f"[CannedErr] http={http} model={model or '?'} "
+            f"account={str(account or '?')[:12]} chars={len(content)} "
+            f"text={_norm_canned(content)[:60]}"
+        )
+        raise HTTPException(
+            status_code=http,
+            detail={"error": {"message": f"{label}: {content[:80]}", "type": typ}},
+            headers={"Retry-After": "5"},
+        )
+
+
+def _chat_chunk_content(s) -> str:
+    """从 chat SSE 字符串中抽取 delta.content。"""
+    if not isinstance(s, str) or not s.startswith("data: "):
+        return ""
+    payload = s[6:].strip()
+    if payload == "[DONE]":
+        return ""
+    try:
+        j = json.loads(payload)
+    except Exception:
+        return ""
+    choices = j.get("choices") or []
+    if not choices:
+        return ""
+    return (choices[0].get("delta") or {}).get("content") or ""
+
+
+async def _safe_aclose(gen) -> None:
+    try:
+        await gen.aclose()
+    except Exception:
+        pass
+
+
+def _canned_error_event_sse(acc: str, http: int, typ: str) -> list:
+    print(
+        f"[CannedErr] stream=chat http={http} chars={len(acc)} "
+        f"text={_norm_canned(acc)[:60]}"
+    )
+    label = "upstream busy" if http == 429 else "input too long"
+    payload = {
+        "error": {
+            "message": f"{label}: {_norm_canned(acc)[:80]}",
+            "type": typ or ("server_error" if http == 429 else "invalid_request_error"),
+            "code": http,
+        }
+    }
+    return [
+        f"data: {json.dumps(payload, ensure_ascii=False)}\n\n",
+        "data: [DONE]\n\n",
+    ]
+
+
+async def _fp_after_stream(gen, account_id, conv_id, messages, bill_model=None):
+    """流式正常耗尽且未出错时才写入会话指纹。
+
+    - 中途断开/异常不写（原实现请求前先写：失败重试被判续接→只发尾句打空 conv）
+    - 罐头终态（429/413 error 事件）不写——终审 I1：错误流耗尽也属"正常耗尽"，
+      无条件写会让失败轮之后的重试被判续接，只发尾句与失败消息在上游重复。
+    - bill_model 给出时（M1：anthropic 流式补计费）：仅在同样"正常耗尽且无罐头
+      终态"时按 message_delta.usage 入账 —— 与指纹同门禁，罐头 429 不计费。
+      用量取 0/0 时跳过（上游没发 usage 事件，避免空入账刷请求数）。
+    """
+    bill = None
+    async for x in gen:
+        bad = False
+        if isinstance(x, str):
+            bad = x.startswith("event: error") or (
+                '"error"' in x and ("upstream busy" in x or "input too long" in x)
+            )
+            if bill_model and not bad and x.startswith("event: message_delta"):
+                for line in x.splitlines():
+                    if line.startswith("data: "):
+                        try:
+                            u = json.loads(line[6:]).get("usage") or {}
+                            bill = (
+                                int(u.get("input_tokens") or 0),
+                                int(u.get("output_tokens") or 0),
+                            )
+                        except Exception:
+                            bill = None
+        elif isinstance(x, dict):
+            bad = x.get("type") == "error"
+        if bad:
+            async for _ in gen:
+                pass
+            return
+        yield x
+    if bill_model and bill and (bill[0] or bill[1]):
+        _add_usage(bill_model, bill[0], bill[1])
+        _update_session_tokens(account_id, conv_id, bill[0])
+    _update_session_fingerprint(account_id, conv_id, messages)
+
+
+async def _gate_chat_canned(gen):
+    """chat SSE 流关口：只持有「仍是罐头前缀」的内容，正常回复零延迟放行。
+
+    确认是罐头错误(繁忙/超长)时丢弃已持有的正文，改发 error 事件 + [DONE]。
+    """
+    held = []
+    acc = ""
+    flushing = False
+    async for s in gen:
+        if flushing:
+            yield s
+            continue
+        t = _chat_chunk_content(s)
+        if t and t.strip() in _GATE_NEUTRAL_HINTS:
+            # 网关自注入提示：透传且不改变关口状态
+            yield s
+            continue
+        if t:
+            acc += t
+        held.append(s)
+        state, http, typ = _canned_state(acc)
+        if state == "hit":
+            await _safe_aclose(gen)
+            for h in held:
+                if '"role"' in h:
+                    yield h
+            for _e in _canned_error_event_sse(acc, http, typ):
+                yield _e
+            return
+        if state == "live":
+            flushing = True
+            for h in held:
+                yield h
+            held.clear()
+    state, http, typ = _canned_state(acc) if acc else ("empty", None, None)
+    if state in ("hit", "hold"):
+        for h in held:
+            if '"role"' in h:
+                yield h
+        for _e in _canned_error_event_sse(acc, http or 429, typ):
+            yield _e
+        return
+    for h in held:
+        yield h
+
+
+async def _gate_resp_canned(gen):
+    """Responses 流关口。
+
+    - 非 delta 事件（created/in_progress/completed…）立即直通，不参与判定，
+      并暂存最近 response 载荷供罐头命中时构造 failed 终态（修复：原实现把
+      created 扣到首 token 才发、error 后无终态 → 等终态的客户端挂起）。
+    - 仅 output_text.delta 进入罐头状态机（与 chat 关口同语义）。
+    """
+    held = []
+    acc = ""
+    flushing = False
+    stashed = None
+
+    def _err_and_terminal(http, acc_text):
+        print(
+            f"[CannedErr] stream=resp http={http} chars={len(acc_text)} "
+            f"text={_norm_canned(acc_text)[:60]}"
+        )
+        label = "upstream busy" if http == 429 else "input too long"
+        err = {
+            "type": "error",
+            "code": "upstream_busy" if http == 429 else "input_too_long",
+            "message": _norm_canned(acc_text)[:80],
+            "http_status": http,
+        }
+        terminal = None
+        if stashed:
+            terminal = {
+                "type": "response.failed",
+                "response": {
+                    **stashed,
+                    "status": "failed",
+                    "error": {
+                        "message": f"{label}: {_norm_canned(acc_text)[:80]}",
+                        "code": http,
+                    },
+                },
+            }
+        return err, terminal
+
+    async for ev in gen:
+        if flushing:
+            yield ev
+            continue
+        if isinstance(ev, dict) and ev.get("type") == "response.output_text.delta":
+            acc += ev.get("delta") or ""
+            held.append(ev)
+        elif isinstance(ev, dict):
+            r = ev.get("response")
+            if isinstance(r, dict) and r.get("id"):
+                stashed = r
+            yield ev
+            continue
+        else:
+            yield ev
+            continue
+        state, http, typ = _canned_state(acc)
+        if state == "hit":
+            await _safe_aclose(gen)
+            err, terminal = _err_and_terminal(http, acc)
+            yield err
+            if terminal:
+                yield terminal
+            return
+        if state == "live":
+            flushing = True
+            for h in held:
+                yield h
+            held.clear()
+    state, http, typ = _canned_state(acc) if acc else ("empty", None, None)
+    if state in ("hit", "hold"):
+        err, terminal = _err_and_terminal(http or 429, acc)
+        yield err
+        if terminal:
+            yield terminal
+        return
+    for h in held:
+        yield h
+
+
 async def _do_response_chat(body: dict, account) -> tuple:
     """非流式 Responses API 聊天。
 
@@ -2004,7 +2510,15 @@ async def _do_response_chat(body: dict, account) -> tuple:
         has_system = any(m.get("role") == "system" for m in messages)
         if structured_format == "json_schema":
             schema = _json_schema_from_text_config(text_config)
-            instruction_text = "Please respond with valid JSON matching this schema."
+            if schema:
+                instruction_text = (
+                    "Please respond with valid JSON matching this schema:\n"
+                    + json.dumps(schema, ensure_ascii=False)
+                )
+            else:
+                instruction_text = (
+                    "Please respond with valid JSON matching this schema."
+                )
         else:
             schema = None
             instruction_text = "Please respond with valid JSON object."
@@ -2021,15 +2535,19 @@ async def _do_response_chat(body: dict, account) -> tuple:
     # 转换 dict 消息为 OpenAIMessage 对象
     openai_messages = []
     for m in messages:
-        openai_messages.append(OpenAIMessage(
-            role=m.get("role", "user"),
-            content=m.get("content"),
-            tool_calls=m.get("tool_calls"),
-            tool_call_id=m.get("tool_call_id"),
-        ))
+        openai_messages.append(
+            OpenAIMessage(
+                role=m.get("role", "user"),
+                content=m.get("content"),
+                tool_calls=m.get("tool_calls"),
+                tool_call_id=m.get("tool_call_id"),
+            )
+        )
 
     # 提取媒体
-    query_text, base64_medias, text_files, processed_msgs = extract_medias_from_messages(openai_messages)
+    query_text, base64_medias, text_files, processed_msgs = (
+        extract_medias_from_messages(openai_messages)
+    )
     effective_model = model
 
     multi_medias = []
@@ -2049,32 +2567,66 @@ async def _do_response_chat(body: dict, account) -> tuple:
                 multi_medias.append(media_obj)
 
     # 构建 tools dict
-    tools_dict = [dict(t) if hasattr(t, 'dict') else t for t in tools] if tools else None
+    tools_dict = (
+        [dict(t) if hasattr(t, "dict") else t for t in tools] if tools else None
+    )
 
     # 构建查询（超长则根据模式裁剪/压缩）
     client = MimoClient(account)
-    if should_compress(openai_messages):
+
+    # 会话管理：与 chat 端点对齐（指纹续接 + 新会话分块全量送达）
+    conv_id, conv_is_new = _get_or_create_session(
+        account.user_id, openai_messages, effective_model
+    )
+    # 指纹只在成功后写入（非流式见函数尾部；流式见 _stream_response_events tail）
+
+    if conv_is_new and should_compress(openai_messages):
         mode = config_manager.config.compression_mode
         if mode == "compress":
-            _, openai_messages = await compress_messages(openai_messages, effective_model, client)
+            _, openai_messages = await compress_messages(
+                openai_messages, effective_model, client
+            )
         else:
             openai_messages = truncate_messages(openai_messages)
-    query = build_query_from_messages(openai_messages, tools=tools_dict)
+
+    if conv_is_new:
+        chunks = build_chunked_queries(openai_messages, tools=tools_dict)
+        query = chunks[-1]
+        for warmup_query in chunks[:-1]:
+            try:
+                await client.call_api(
+                    warmup_query, False, effective_model, conversation_id=conv_id
+                )
+                print(
+                    f"[QueryGuard] responses warmup chunk ({len(warmup_query)} chars) conv {conv_id[:8]}"
+                )
+            except Exception as e:
+                print(f"[QueryGuard] responses warmup chunk failed: {e}")
+    else:
+        query = build_query_from_messages(
+            openai_messages, tools=tools_dict, continuation=True
+        )
 
     thinking = False
     try:
         content, think_content, usage, citations = await client.call_api(
-            query, thinking, effective_model, multi_medias
+            query, thinking, effective_model, multi_medias, conversation_id=conv_id
         )
     except MimoApiError as e:
         raise HTTPException(
             status_code=e.status_code,
-            detail={"error": {"message": f"MiMo API: {e.response_body[:200]}"}}
+            detail={"error": {"message": f"MiMo API: {e.response_body[:200]}"}},
         )
     except Exception as e:
         import traceback
+
         traceback.print_exc()
         raise HTTPException(status_code=500, detail={"error": {"message": str(e)}})
+
+    # 成功后刷新指纹（截断/压缩后的消息为准）并记录用量
+    _update_session_fingerprint(account.user_id, conv_id, openai_messages)
+    if usage:
+        _update_session_tokens(account.user_id, conv_id, usage.get("promptTokens", 0))
 
     # 清理输出
     content = _strip_tool_result_blocks(content)
@@ -2082,17 +2634,24 @@ async def _do_response_chat(body: dict, account) -> tuple:
     # 额外处理：模型可能输出多个 think 块，_parse_think_tags 只剥除了第一个
     remaining_thinks = []
     cleaned_content = re.sub(
-        r'<think>(.*?)</think>',
-        lambda m: remaining_thinks.append(m.group(1).strip()) or '',
+        r"<think>(.*?)</think>",
+        lambda m: remaining_thinks.append(m.group(1).strip()) or "",
         content,
-        flags=re.DOTALL
+        flags=re.DOTALL,
     )
     # 过滤空 think 块（模型可能输出 <think></think>）
     remaining_thinks = [t for t in remaining_thinks if t]
     if remaining_thinks:
         content = cleaned_content.strip()
-        extra_think = '\n'.join(remaining_thinks)
-        think_content = (think_content + '\n' + extra_think).strip() if think_content else extra_think
+        extra_think = "\n".join(remaining_thinks)
+        think_content = (
+            (think_content + "\n" + extra_think).strip()
+            if think_content
+            else extra_think
+        )
+
+    # 罐头错误（繁忙/超长）→ 真错误码，别当正常回复返回
+    _raise_if_error_content(content, model=effective_model, account=account.user_id)
 
     # 构建 items
     items = []
@@ -2133,7 +2692,8 @@ async def _do_response_chat(body: dict, account) -> tuple:
 
 # ─── 核心函数：流式 ──────────────────────────────────────────
 
-async def _stream_response_events(body: dict, account):
+
+async def _stream_response_events_inner(body: dict, account):
     """流式 Responses API 事件生成器。
 
     Yields:
@@ -2168,14 +2728,18 @@ async def _stream_response_events(body: dict, account):
 
     openai_messages = []
     for m in messages:
-        openai_messages.append(OpenAIMessage(
-            role=m.get("role", "user"),
-            content=m.get("content"),
-            tool_calls=m.get("tool_calls"),
-            tool_call_id=m.get("tool_call_id"),
-        ))
+        openai_messages.append(
+            OpenAIMessage(
+                role=m.get("role", "user"),
+                content=m.get("content"),
+                tool_calls=m.get("tool_calls"),
+                tool_call_id=m.get("tool_call_id"),
+            )
+        )
 
-    query_text, base64_medias, text_files, processed_msgs = extract_medias_from_messages(openai_messages)
+    query_text, base64_medias, text_files, processed_msgs = (
+        extract_medias_from_messages(openai_messages)
+    )
     effective_model = model
 
     multi_medias = []
@@ -2194,17 +2758,45 @@ async def _stream_response_events(body: dict, account):
             if media_obj:
                 multi_medias.append(media_obj)
 
-    tools_dict = [dict(t) if hasattr(t, 'dict') else t for t in tools] if tools else None
+    tools_dict = (
+        [dict(t) if hasattr(t, "dict") else t for t in tools] if tools else None
+    )
 
     # 构建查询（超长则根据模式裁剪/压缩）— 与 _do_response_chat 保持一致
     client = MimoClient(account)
-    if should_compress(openai_messages):
+
+    # 会话管理：与 chat 端点对齐（指纹续接 + 新会话分块全量送达）
+    conv_id, conv_is_new = _get_or_create_session(
+        account.user_id, openai_messages, effective_model
+    )
+    # 指纹只在成功后写入（非流式见函数尾部；流式见 _stream_response_events tail）
+
+    if conv_is_new and should_compress(openai_messages):
         mode = config_manager.config.compression_mode
         if mode == "compress":
-            _, openai_messages = await compress_messages(openai_messages, effective_model, client)
+            _, openai_messages = await compress_messages(
+                openai_messages, effective_model, client
+            )
         else:
             openai_messages = truncate_messages(openai_messages)
-    query = build_query_from_messages(openai_messages, tools=tools_dict)
+
+    if conv_is_new:
+        chunks = build_chunked_queries(openai_messages, tools=tools_dict)
+        query = chunks[-1]
+        for warmup_query in chunks[:-1]:
+            try:
+                await client.call_api(
+                    warmup_query, False, effective_model, conversation_id=conv_id
+                )
+                print(
+                    f"[QueryGuard] responses-stream warmup chunk ({len(warmup_query)} chars) conv {conv_id[:8]}"
+                )
+            except Exception as e:
+                print(f"[QueryGuard] responses-stream warmup chunk failed: {e}")
+    else:
+        query = build_query_from_messages(
+            openai_messages, tools=tools_dict, continuation=True
+        )
     thinking = False
 
     response_id = body.get("_response_id") or _gen_response_id()
@@ -2256,13 +2848,15 @@ async def _stream_response_events(body: dict, account):
             # 有工具定义：使用 StreamSieve
             tool_names = get_tool_names(tools_dict)
             sieve = StreamSieve(
-                mode='tool_call',
+                mode="tool_call",
                 parse_fn=lambda text: extract_tool_call(text, tool_names),
             )
             in_think = False
             buffer = ""
 
-            async for sse_data in stream_chat(client, query, thinking, effective_model, multi_medias):
+            async for sse_data in client.stream_api(
+                query, thinking, effective_model, multi_medias, conversation_id=conv_id
+            ):
                 if sse_data.get("type") == "usage":
                     api_usage = sse_data
                     continue
@@ -2279,13 +2873,17 @@ async def _stream_response_events(body: dict, account):
                             safe, keep = _safe_flush(buffer[:idx])
                             if safe:
                                 for ev in sieve.feed(safe):
-                                    if ev.type == 'text':
-                                        clean = _clean_response_text(ev.data, tool_names)
+                                    if ev.type == "text":
+                                        clean = _clean_stream_segment(
+                                            ev.data, tool_names
+                                        )
                                         if clean:
                                             text_parts.append(clean)
                                             if not content_started:
                                                 content_started = True
-                                                item = _response_text_item("", message_item_id)
+                                                item = _response_text_item(
+                                                    "", message_item_id
+                                                )
                                                 oi, start_evt = _start_output_item(item)
                                                 if start_evt:
                                                     yield start_evt
@@ -2299,24 +2897,28 @@ async def _stream_response_events(body: dict, account):
                                             yield {
                                                 "type": "response.output_text.delta",
                                                 "item_id": message_item_id,
-                                                "output_index": output_indices.get(message_item_id, 0),
+                                                "output_index": output_indices.get(
+                                                    message_item_id, 0
+                                                ),
                                                 "content_index": 0,
                                                 "delta": clean,
                                             }
                             in_think = True
-                            buffer = buffer[idx + len(THINK_OPEN):]
+                            buffer = buffer[idx + len(THINK_OPEN) :]
                             continue
 
                         safe, keep = _safe_flush(buffer)
                         if safe:
                             for ev in sieve.feed(safe):
-                                if ev.type == 'text':
-                                    clean = _clean_response_text(ev.data, tool_names)
+                                if ev.type == "text":
+                                    clean = _clean_stream_segment(ev.data, tool_names)
                                     if clean:
                                         text_parts.append(clean)
                                         if not content_started:
                                             content_started = True
-                                            item = _response_text_item("", message_item_id)
+                                            item = _response_text_item(
+                                                "", message_item_id
+                                            )
                                             oi, start_evt = _start_output_item(item)
                                             if start_evt:
                                                 yield start_evt
@@ -2330,11 +2932,13 @@ async def _stream_response_events(body: dict, account):
                                         yield {
                                             "type": "response.output_text.delta",
                                             "item_id": message_item_id,
-                                            "output_index": output_indices.get(message_item_id, 0),
+                                            "output_index": output_indices.get(
+                                                message_item_id, 0
+                                            ),
                                             "content_index": 0,
                                             "delta": clean,
                                         }
-                                elif ev.type == 'tool_calls':
+                                elif ev.type == "tool_calls":
                                     for tc in ev.data:
                                         idx = len(tool_calls_map)
                                         fc_item = _response_function_call_item(tc)
@@ -2342,12 +2946,20 @@ async def _stream_response_events(body: dict, account):
                                         tool_calls_map[idx] = {
                                             "id": fc_id,
                                             "call_id": fc_item.get("call_id", fc_id),
-                                            "name": tc.get("function", {}).get("name", ""),
-                                            "arguments": tc.get("function", {}).get("arguments", "{}"),
+                                            "name": tc.get("function", {}).get(
+                                                "name", ""
+                                            ),
+                                            "arguments": tc.get("function", {}).get(
+                                                "arguments", "{}"
+                                            ),
                                             "status": "completed",
                                         }
                                         # output_item.added 不预填 arguments
-                                        added_item = {k: v for k, v in fc_item.items() if k != "arguments"}
+                                        added_item = {
+                                            k: v
+                                            for k, v in fc_item.items()
+                                            if k != "arguments"
+                                        }
                                         oi, start_evt = _start_output_item(added_item)
                                         if start_evt:
                                             yield start_evt
@@ -2376,12 +2988,14 @@ async def _stream_response_events(body: dict, account):
                                 yield {
                                     "type": "response.reasoning_text.delta",
                                     "item_id": reasoning_item_id,
-                                    "output_index": output_indices.get(reasoning_item_id, 0),
+                                    "output_index": output_indices.get(
+                                        reasoning_item_id, 0
+                                    ),
                                     "content_index": 0,
                                     "delta": safe,
                                 }
                             in_think = False
-                            buffer = buffer[idx + len(THINK_CLOSE):]
+                            buffer = buffer[idx + len(THINK_CLOSE) :]
                             continue
 
                         safe, keep = _safe_flush(buffer)
@@ -2395,7 +3009,9 @@ async def _stream_response_events(body: dict, account):
                             yield {
                                 "type": "response.reasoning_text.delta",
                                 "item_id": reasoning_item_id,
-                                "output_index": output_indices.get(reasoning_item_id, 0),
+                                "output_index": output_indices.get(
+                                    reasoning_item_id, 0
+                                ),
                                 "content_index": 0,
                                 "delta": safe,
                             }
@@ -2405,8 +3021,8 @@ async def _stream_response_events(body: dict, account):
             # Flush buffer
             if buffer and not in_think:
                 for ev in sieve.feed(buffer):
-                    if ev.type == 'text':
-                        clean = _clean_response_text(ev.data, tool_names)
+                    if ev.type == "text":
+                        clean = _clean_stream_segment(ev.data, tool_names)
                         if clean:
                             text_parts.append(clean)
                             if not content_started:
@@ -2431,8 +3047,8 @@ async def _stream_response_events(body: dict, account):
                             }
 
             for ev in sieve.flush():
-                if ev.type == 'text':
-                    clean = _clean_response_text(ev.data, tool_names)
+                if ev.type == "text":
+                    clean = _clean_stream_segment(ev.data, tool_names)
                     if clean:
                         text_parts.append(clean)
                         if not content_started:
@@ -2455,7 +3071,7 @@ async def _stream_response_events(body: dict, account):
                             "content_index": 0,
                             "delta": clean,
                         }
-                elif ev.type == 'tool_calls':
+                elif ev.type == "tool_calls":
                     for tc in ev.data:
                         idx = len(tool_calls_map)
                         fc_item = _response_function_call_item(tc)
@@ -2468,7 +3084,9 @@ async def _stream_response_events(body: dict, account):
                             "status": "completed",
                         }
                         # output_item.added 不预填 arguments
-                        added_item = {k: v for k, v in fc_item.items() if k != "arguments"}
+                        added_item = {
+                            k: v for k, v in fc_item.items() if k != "arguments"
+                        }
                         oi, start_evt = _start_output_item(added_item)
                         if start_evt:
                             yield start_evt
@@ -2486,7 +3104,9 @@ async def _stream_response_events(body: dict, account):
             in_think = False
             buffer = ""
 
-            async for sse_data in stream_chat(client, query, thinking, effective_model, multi_medias):
+            async for sse_data in client.stream_api(
+                query, thinking, effective_model, multi_medias, conversation_id=conv_id
+            ):
                 if sse_data.get("type") == "usage":
                     api_usage = sse_data
                     continue
@@ -2502,7 +3122,7 @@ async def _stream_response_events(body: dict, account):
                         if idx != -1:
                             safe, keep = _safe_flush(buffer[:idx])
                             if safe:
-                                clean = _clean_response_text(safe)
+                                clean = _clean_stream_segment(safe)
                                 if clean:
                                     text_parts.append(clean)
                                     if not content_started:
@@ -2521,17 +3141,19 @@ async def _stream_response_events(body: dict, account):
                                     yield {
                                         "type": "response.output_text.delta",
                                         "item_id": message_item_id,
-                                        "output_index": output_indices.get(message_item_id, 0),
+                                        "output_index": output_indices.get(
+                                            message_item_id, 0
+                                        ),
                                         "content_index": 0,
                                         "delta": clean,
                                     }
                             in_think = True
-                            buffer = buffer[idx + len(THINK_OPEN):]
+                            buffer = buffer[idx + len(THINK_OPEN) :]
                             continue
 
                         safe, keep = _safe_flush(buffer)
                         if safe:
-                            clean = _clean_response_text(safe)
+                            clean = _clean_stream_segment(safe)
                             if clean:
                                 text_parts.append(clean)
                                 if not content_started:
@@ -2550,7 +3172,9 @@ async def _stream_response_events(body: dict, account):
                                 yield {
                                     "type": "response.output_text.delta",
                                     "item_id": message_item_id,
-                                    "output_index": output_indices.get(message_item_id, 0),
+                                    "output_index": output_indices.get(
+                                        message_item_id, 0
+                                    ),
                                     "content_index": 0,
                                     "delta": clean,
                                 }
@@ -2569,12 +3193,14 @@ async def _stream_response_events(body: dict, account):
                                 yield {
                                     "type": "response.reasoning_text.delta",
                                     "item_id": reasoning_item_id,
-                                    "output_index": output_indices.get(reasoning_item_id, 0),
+                                    "output_index": output_indices.get(
+                                        reasoning_item_id, 0
+                                    ),
                                     "content_index": 0,
                                     "delta": safe,
                                 }
                             in_think = False
-                            buffer = buffer[idx + len(THINK_CLOSE):]
+                            buffer = buffer[idx + len(THINK_CLOSE) :]
                             continue
 
                         safe, keep = _safe_flush(buffer)
@@ -2588,7 +3214,9 @@ async def _stream_response_events(body: dict, account):
                             yield {
                                 "type": "response.reasoning_text.delta",
                                 "item_id": reasoning_item_id,
-                                "output_index": output_indices.get(reasoning_item_id, 0),
+                                "output_index": output_indices.get(
+                                    reasoning_item_id, 0
+                                ),
                                 "content_index": 0,
                                 "delta": safe,
                             }
@@ -2597,7 +3225,7 @@ async def _stream_response_events(body: dict, account):
 
             # 发送剩余缓冲区内容
             if buffer:
-                clean = _clean_response_text(buffer)
+                clean = _clean_stream_segment(buffer)
                 if clean:
                     if in_think:
                         reasoning_parts.append(clean)
@@ -2635,10 +3263,18 @@ async def _stream_response_events(body: dict, account):
         # 构建 output items
         output_by_id: dict[str, dict] = {}
         if reasoning_parts:
-            output_by_id[reasoning_item_id] = _response_reasoning_item("".join(reasoning_parts), reasoning_item_id)
-        full_text = _normalize_structured_output_text("".join(text_parts), text_config) if text_parts else ""
+            output_by_id[reasoning_item_id] = _response_reasoning_item(
+                "".join(reasoning_parts), reasoning_item_id
+            )
+        full_text = (
+            _normalize_structured_output_text("".join(text_parts), text_config)
+            if text_parts
+            else ""
+        )
         if full_text:
-            output_by_id[message_item_id] = _response_text_item(full_text, message_item_id)
+            output_by_id[message_item_id] = _response_text_item(
+                full_text, message_item_id
+            )
         for idx in sorted(tool_calls_map.keys()):
             tc = tool_calls_map[idx]
             output_by_id[tc["id"]] = {
@@ -2659,9 +3295,10 @@ async def _stream_response_events(body: dict, account):
                     yield start_evt
 
         output = [
-            item for _, item in sorted(
+            item
+            for _, item in sorted(
                 output_by_id.items(),
-                key=lambda pair: output_indices.get(pair[0], len(output_indices))
+                key=lambda pair: output_indices.get(pair[0], len(output_indices)),
             )
         ]
 
@@ -2713,7 +3350,11 @@ async def _stream_response_events(body: dict, account):
             completion_record = {
                 "input_tokens": api_usage.get("promptTokens", 0),
                 "output_tokens": api_usage.get("completionTokens", 0),
-                "total_tokens": api_usage.get("totalTokens", 0) or (api_usage.get("promptTokens", 0) + api_usage.get("completionTokens", 0)),
+                "total_tokens": api_usage.get("totalTokens", 0)
+                or (
+                    api_usage.get("promptTokens", 0)
+                    + api_usage.get("completionTokens", 0)
+                ),
             }
         else:
             total_reasoning = "".join(reasoning_parts)
@@ -2725,6 +3366,20 @@ async def _stream_response_events(body: dict, account):
                 "output_tokens": approx_completion,
                 "total_tokens": approx_prompt + approx_completion,
             }
+
+        # 成功收尾：刷新会话指纹并记录用量（与 chat 端点对齐）
+        _update_session_fingerprint(account.user_id, conv_id, openai_messages)
+        if api_usage:
+            # M1：流式成功路径补入账（原实现只有非流式调 _add_usage）
+            # 用量与模型名同取上游 usage / 实际调用模型，估算路径不入账
+            _add_usage(
+                effective_model,
+                api_usage.get("promptTokens", 0),
+                api_usage.get("completionTokens", 0),
+            )
+            _update_session_tokens(
+                account.user_id, conv_id, api_usage.get("promptTokens", 0)
+            )
 
         completed_payload = dict(init_payload)
         completed_payload["status"] = "completed"
@@ -2738,7 +3393,10 @@ async def _stream_response_events(body: dict, account):
     except MimoApiError as e:
         failed_payload = dict(init_payload)
         failed_payload["status"] = "failed"
-        failed_payload["error"] = {"message": f"MiMo API {e.status_code}: {e.response_body[:200]}", "type": "server_error"}
+        failed_payload["error"] = {
+            "message": f"MiMo API {e.status_code}: {e.response_body[:200]}",
+            "type": "server_error",
+        }
         yield {"type": "response.failed", "response": failed_payload}
     except httpx.ReadTimeout:
         failed_payload = dict(init_payload)
@@ -2752,6 +3410,12 @@ async def _stream_response_events(body: dict, account):
         yield {"type": "response.failed", "response": failed_payload}
 
 
+async def _stream_response_events(body: dict, account):
+    """流式事件生成器（外层加罐头错误关口）。"""
+    async for ev in _gate_resp_canned(_stream_response_events_inner(body, account)):
+        yield ev
+
+
 async def _sse_stream_response(body: dict, account):
     """将 _stream_response_events 包装为 SSE 格式。"""
     async for event in _stream_response_events(body, account):
@@ -2759,6 +3423,7 @@ async def _sse_stream_response(body: dict, account):
 
 
 # ─── 路由：8 个 Responses API 端点 ──────────────────────────
+
 
 @router.post("/v1/responses")
 async def create_response(
@@ -2769,15 +3434,26 @@ async def create_response(
     """创建 Response（非流式/流式）。"""
     api_key = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
     if not validate_api_key(api_key):
-        raise HTTPException(status_code=401, detail={"error": {"message": "invalid api key"}})
+        raise HTTPException(
+            status_code=401, detail={"error": {"message": "invalid api key"}}
+        )
 
     body = await request.json()
     stream = body.get("stream", False)
     body["_response_id"] = _gen_response_id()
 
-    account = config_manager.get_next_account()
+    _pin = body.get("input")
+    if isinstance(_pin, str):
+        _pin = [{"role": "user", "content": _pin}]
+    elif isinstance(_pin, list):
+        _pin = [m for m in _pin if isinstance(m, dict)]
+    else:
+        _pin = []
+    account = config_manager.get_account_for_messages(_pin)
     if not account:
-        raise HTTPException(status_code=503, detail={"error": {"message": "no mimo account"}})
+        raise HTTPException(
+            status_code=503, detail={"error": {"message": "no mimo account"}}
+        )
 
     if stream:
         return StreamingResponse(
@@ -2787,7 +3463,7 @@ async def create_response(
                 "Cache-Control": "no-cache, no-transform",
                 "X-Accel-Buffering": "no",
                 "Connection": "keep-alive",
-            }
+            },
         )
 
     # 非流式
@@ -2819,8 +3495,11 @@ async def create_response(
 
     # 记录用量
     if usage:
-        _add_usage(model_used, usage.get("promptTokens", 0) or usage.get("prompt_tokens", 0),
-                   usage.get("completionTokens", 0) or usage.get("completion_tokens", 0))
+        _add_usage(
+            model_used,
+            usage.get("promptTokens", 0) or usage.get("prompt_tokens", 0),
+            usage.get("completionTokens", 0) or usage.get("completion_tokens", 0),
+        )
 
     return response_obj
 
@@ -2834,11 +3513,15 @@ async def count_input_tokens(
     """估算 input tokens。"""
     api_key = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
     if not validate_api_key(api_key):
-        raise HTTPException(status_code=401, detail={"error": {"message": "invalid api key"}})
+        raise HTTPException(
+            status_code=401, detail={"error": {"message": "invalid api key"}}
+        )
 
     body = await request.json()
     input_value = body.get("input")
-    instructions = body.get("instructions") if isinstance(body.get("instructions"), str) else None
+    instructions = (
+        body.get("instructions") if isinstance(body.get("instructions"), str) else None
+    )
     tools = body.get("tools") if isinstance(body.get("tools"), list) else None
     count = _count_response_input_tokens(input_value, instructions, tools)
     return {"object": "response.input_tokens", "input_tokens": count}
@@ -2849,7 +3532,9 @@ def _compact_response_record(source: dict, body: dict) -> dict:
     response_id = _gen_response_id()
     now = int(time.time())
     source_text = _extract_output_text(source.get("output", []))
-    compact_text = body.get("summary") if isinstance(body.get("summary"), str) else source_text
+    compact_text = (
+        body.get("summary") if isinstance(body.get("summary"), str) else source_text
+    )
     compact_item = _response_text_item(compact_text or "", response_id)
     compact_messages = [{"role": "assistant", "content": compact_text or ""}]
     compact_body = {
@@ -2860,25 +3545,34 @@ def _compact_response_record(source: dict, body: dict) -> dict:
         "metadata": dict(source.get("metadata") or {}),
         "store": True,
     }
-    compact_body["metadata"].update({
-        "compacted": True,
-        "source_response_id": source.get("id"),
-    })
+    compact_body["metadata"].update(
+        {
+            "compacted": True,
+            "source_response_id": source.get("id"),
+        }
+    )
     record = _make_response_object(
         response_id=response_id,
         model=compact_body["model"],
         status="completed",
         items=[_response_text_item(compact_text or "")],
         usage={
-            "prompt_tokens": _count_tokens(json.dumps(source.get("_input", []), ensure_ascii=False)),
+            "prompt_tokens": _count_tokens(
+                json.dumps(source.get("_input", []), ensure_ascii=False)
+            ),
             "completion_tokens": _count_tokens(compact_text or ""),
-            "total_tokens": _count_tokens(json.dumps(source.get("_input", []), ensure_ascii=False)) + _count_tokens(compact_text or ""),
+            "total_tokens": _count_tokens(
+                json.dumps(source.get("_input", []), ensure_ascii=False)
+            )
+            + _count_tokens(compact_text or ""),
         },
     )
     record["_messages"] = compact_messages
     record["_input"] = compact_body["input"]
     record["_body"] = compact_body
     record["store"] = True
+    # 构建器必须回原始件：调用方先 _save 再对外脱敏——存盘丢 _input 会让
+    # 二次 compact/该 id 的 input_items 退化为空（终审 I2）
     return record
 
 
@@ -2891,18 +3585,36 @@ async def compact_response(
     """压缩 response。"""
     api_key = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
     if not validate_api_key(api_key):
-        raise HTTPException(status_code=401, detail={"error": {"message": "invalid api key"}})
+        raise HTTPException(
+            status_code=401, detail={"error": {"message": "invalid api key"}}
+        )
 
     body = await request.json()
     response_id = body.get("response_id") or body.get("previous_response_id")
     if not response_id:
-        raise HTTPException(status_code=400, detail={"error": {"message": "response_id is required", "type": "invalid_request_error"}})
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "message": "response_id is required",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
     source = _get_response_record(response_id)
     if not source:
-        raise HTTPException(status_code=404, detail={"error": {"message": f"response {response_id} not found", "type": "invalid_request_error"}})
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "message": f"response {response_id} not found",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
     record = _compact_response_record(source, body)
     _save_response_record(record)
-    return record
+    return _public_response_record(record)
 
 
 @router.post("/v1/responses/{response_id}/compact")
@@ -2915,15 +3627,25 @@ async def compact_response_by_id(
     """按 ID 压缩 response。"""
     api_key = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
     if not validate_api_key(api_key):
-        raise HTTPException(status_code=401, detail={"error": {"message": "invalid api key"}})
+        raise HTTPException(
+            status_code=401, detail={"error": {"message": "invalid api key"}}
+        )
 
     body = await request.json()
     source = _get_response_record(response_id)
     if not source:
-        raise HTTPException(status_code=404, detail={"error": {"message": f"response {response_id} not found", "type": "invalid_request_error"}})
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "message": f"response {response_id} not found",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
     record = _compact_response_record(source, body)
     _save_response_record(record)
-    return record
+    return _public_response_record(record)
 
 
 @router.post("/v1/responses/{response_id}/cancel")
@@ -2935,15 +3657,25 @@ async def cancel_response(
     """取消 response。"""
     api_key = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
     if not validate_api_key(api_key):
-        raise HTTPException(status_code=401, detail={"error": {"message": "invalid api key"}})
+        raise HTTPException(
+            status_code=401, detail={"error": {"message": "invalid api key"}}
+        )
 
     record = _get_response_record(response_id)
     if not record:
-        raise HTTPException(status_code=404, detail={"error": {"message": f"response {response_id} not found", "type": "invalid_request_error"}})
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "message": f"response {response_id} not found",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
     if record.get("status") == "cancelled":
-        return record
+        return _public_response_record(record)
     if record.get("status") in _RESPONSE_TERMINAL_STATUSES:
-        return record
+        return _public_response_record(record)
 
     now = int(time.time())
     record["status"] = "cancelled"
@@ -2951,7 +3683,18 @@ async def cancel_response(
     record["error"] = None
     record["incomplete_details"] = None
     _update_response_record(response_id, record)
-    return record
+    return _public_response_record(record)
+
+
+def _public_response_record(record):
+    """对外返回的 response 记录：剔除 `_` 前缀内部字段。
+
+    `_body/_input/_messages` 含完整请求（instructions、对话历史、base64 附件），
+    原实现 GET/compact/cancel 原样回吐 → 敏感面泄漏（磁盘+API 双份）。
+    """
+    if not isinstance(record, dict):
+        return record
+    return {k: v for k, v in record.items() if not str(k).startswith("_")}
 
 
 @router.get("/v1/responses/{response_id}")
@@ -2963,12 +3706,22 @@ async def get_response(
     """获取 response 记录。"""
     api_key = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
     if not validate_api_key(api_key):
-        raise HTTPException(status_code=401, detail={"error": {"message": "invalid api key"}})
+        raise HTTPException(
+            status_code=401, detail={"error": {"message": "invalid api key"}}
+        )
 
     record = _get_response_record(response_id)
     if not record:
-        raise HTTPException(status_code=404, detail={"error": {"message": f"response {response_id} not found", "type": "invalid_request_error"}})
-    return record
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "message": f"response {response_id} not found",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
+    return _public_response_record(record)
 
 
 @router.get("/v1/responses/{response_id}/input_items")
@@ -2981,22 +3734,46 @@ async def get_response_input_items(
     """获取 response 的 input items。"""
     api_key = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
     if not validate_api_key(api_key):
-        raise HTTPException(status_code=401, detail={"error": {"message": "invalid api key"}})
+        raise HTTPException(
+            status_code=401, detail={"error": {"message": "invalid api key"}}
+        )
 
     record = _get_response_record(response_id)
     if not record:
-        raise HTTPException(status_code=404, detail={"error": {"message": f"response {response_id} not found", "type": "invalid_request_error"}})
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "message": f"response {response_id} not found",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
 
     stored_items = record.get("_input") or record.get("input") or []
     if not isinstance(stored_items, list):
         stored_items = [stored_items] if stored_items else []
 
     # 统一转换为 dict 格式（input 可能是纯字符串）
+    # id 必须确定性生成：原实现 str 分支用 uuid4 每次 GET 重生成 →
+    # after/before 游标永失效、分页不可用（专家 C 实测两连 GET 不一致）
     normalized = []
     for item in stored_items:
         if isinstance(item, str):
-            normalized.append({"id": f"inp_{uuid.uuid4().hex[:24]}", "type": "input_text", "text": item})
+            _h = _hashlib.sha256(item.encode()).hexdigest()[:24]
+            normalized.append(
+                {
+                    "id": f"inp_{_h}",
+                    "type": "input_text",
+                    "text": item,
+                }
+            )
         elif isinstance(item, dict):
+            if not item.get("id"):
+                _h = _hashlib.sha256(
+                    json.dumps(item, sort_keys=True, default=str).encode()
+                ).hexdigest()[:24]
+                item = {**item, "id": f"inp_{_h}"}
             normalized.append(item)
     stored_items = normalized
 
@@ -3004,13 +3781,23 @@ async def get_response_input_items(
     try:
         limit = max(1, min(int(limit_raw), 100)) if limit_raw is not None else 20
     except ValueError:
-        raise HTTPException(status_code=400, detail={"error": {"message": "invalid limit", "type": "invalid_request_error"}})
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {"message": "invalid limit", "type": "invalid_request_error"}
+            },
+        )
 
     after = request.query_params.get("after")
     before = request.query_params.get("before")
     order = (request.query_params.get("order") or "desc").lower()
     if order not in ("asc", "desc"):
-        raise HTTPException(status_code=400, detail={"error": {"message": "invalid order", "type": "invalid_request_error"}})
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {"message": "invalid order", "type": "invalid_request_error"}
+            },
+        )
 
     # 简单分页
     ordered = list(stored_items)
@@ -3018,9 +3805,11 @@ async def get_response_input_items(
         ordered = list(reversed(ordered))
     if after:
         idx = next((i for i, item in enumerate(ordered) if item.get("id") == after), -1)
-        ordered = ordered[idx + 1:] if idx != -1 else []
+        ordered = ordered[idx + 1 :] if idx != -1 else []
     if before:
-        idx = next((i for i, item in enumerate(ordered) if item.get("id") == before), -1)
+        idx = next(
+            (i for i, item in enumerate(ordered) if item.get("id") == before), -1
+        )
         ordered = ordered[:idx] if idx != -1 else []
 
     has_more = len(ordered) > limit
@@ -3044,8 +3833,18 @@ async def delete_response(
     """删除 response 记录。"""
     api_key = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
     if not validate_api_key(api_key):
-        raise HTTPException(status_code=401, detail={"error": {"message": "invalid api key"}})
+        raise HTTPException(
+            status_code=401, detail={"error": {"message": "invalid api key"}}
+        )
 
     if not _delete_response_record(response_id):
-        raise HTTPException(status_code=404, detail={"error": {"message": f"response {response_id} not found", "type": "invalid_request_error"}})
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "message": f"response {response_id} not found",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
     return {"id": response_id, "object": "response", "deleted": True}

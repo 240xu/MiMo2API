@@ -1,466 +1,449 @@
-"""Mimo API客户端"""
+"""Mimo API 客户端 (协议解析全部委托 app.mimo_protocol 离线层)。"""
 
-import json
-import os
-import uuid
-import httpx
 import asyncio
-import traceback
-from typing import Optional, Tuple, AsyncIterator
-from .config import MimoAccount
+import os
+from typing import Any, AsyncIterator, Tuple
 
-# ─── 重试配置 ─────────────────────────────────────────────
+import httpx
+
+from .config import MimoAccount
+from .mimo_protocol import (
+    FASTCHAT_API_BASE,
+    MimoApiError,
+    MimoSSEParser,
+    NormalizedEvent,
+    PATHS,
+    STUDIO_BASE,
+    ThinkStreamState,
+    aggregate_chat_events,
+    build_asr_recognize_body,
+    build_chat_body,
+    build_conversation_delete_body,
+    build_conversation_save_body,
+    build_cookies_from_account,
+    build_headers,
+    build_params,
+    build_resource_parse_params,
+    build_tts_generate_body,
+    build_upload_info_body,
+    chat_url_for_body,
+    extract_error_text,
+    normalize_usage,
+    parse_asr_status,
+    parse_conversation_delete,
+    parse_conversation_save,
+    parse_json_body,
+    parse_login_url_response,
+    parse_resource_parse,
+    parse_sign_key,
+    parse_tts_generate,
+    parse_tts_status,
+    parse_upload_info,
+    parse_user_info,
+    split_think_tags,
+)
+
 MAX_RETRIES = 3
 RETRY_BASE_DELAY = 1.0
 RETRY_MAX_DELAY = 10.0
 
 
-THINK_OPEN = "<think>"
-THINK_CLOSE = "</think>"
-
-
-async def stream_chat(client, query, thinking, model, multi_medias=None,
-                      conversation_id=None, reasoning_effort=None):
-    """stream_api 的兼容层：把 v3 的 reasoning 增量折成 <think> 标签。
-
-    routes / anthropic_routes 各端点仍按标签解析思考块，这里只做协议形状转换，
-    正文、usage、citations 原样透传。
-    """
-    in_think = False
-    async for item in client.stream_api(
-        query, thinking, model, multi_medias,
-        conversation_id=conversation_id, reasoning_effort=reasoning_effort,
-    ):
-        kind = item.get("type")
-        if kind == "reasoning":
-            piece = item.get("content") or ""
-            if not piece:
-                continue
-            if not in_think:
-                in_think = True
-                piece = THINK_OPEN + piece
-            yield {"type": "text", "content": piece}
-            continue
-        if kind == "text":
-            piece = item.get("content") or ""
-            if not piece:
-                continue
-            if in_think:
-                in_think = False
-                piece = THINK_CLOSE + piece
-            yield {"type": "text", "content": piece}
-            continue
-        yield item
-    if in_think:
-        yield {"type": "text", "content": THINK_CLOSE}
-
-
-class MimoApiError(Exception):
-    """MiMo API上游错误，携带HTTP状态码和响应体"""
-    def __init__(self, status_code: int, response_body: str):
-        self.status_code = status_code
-        self.response_body = response_body
-        super().__init__(f"MiMo API error {status_code}: {response_body[:200]}")
-
-
-def _use_fastchat(model: str) -> bool:
-    """ultra 系模型只在 fastchat 网关可用（react/chat 对其回「模型名称错误」）。"""
-    return "ultraspeed" in (model or "").lower()
-
-
-class FastchatSplitter:
-    """fastchat bot/chat 的 message.content 拆分器。
-
-    实测协议（3 次采样一致）：``<think>\x00思考文本</think>\x00正文``。
-    - NUL 前是 <think>（无斜杠）→ 其后进入思考段
-    - NUL 前是 </think>（带斜杠）→ 其后进入正文段
-    上游忽略 enableThinking，思考段总是下发；是否对外暴露由调用方按 thinking 旗标过滤。
-    标记与 NUL 可能跨 chunk：尾部按分隔符前缀持有，输出时剥净残留标记。
-    """
-
-    _OPEN = "<think>"
-    _CLOSE = "</think>"
-
-    def __init__(self):
-        self.mode = "text"
-        self._buf = ""
-
-    def feed(self, chunk: str) -> list:
-        """喂入增量内容，返回 [(mode, text), ...]，mode ∈ {"reasoning","text"}。"""
-        self._buf += chunk or ""
-        out = []
-        while True:
-            i = self._buf.find("\x00")
-            if i < 0:
-                break
-            head, self._buf = self._buf[:i], self._buf[i + 1:]
-            prev_mode = self.mode
-            if head.endswith(self._CLOSE):
-                self.mode = "text"
-                head = head[: -len(self._CLOSE)]
-            elif head.endswith(self._OPEN):
-                self.mode = "reasoning"
-                head = head[: -len(self._OPEN)]
-            head = self._clean(head)
-            if head:
-                out.append((prev_mode, head))
-        # 无 NUL：持有尾部可能的分隔符前缀（标记或 NUL 跨 chunk）
-        hold = 0
-        for tag in (self._OPEN, self._CLOSE):
-            for k in range(len(tag), 0, -1):
-                if self._buf.endswith(tag[:k]):
-                    hold = max(hold, k)
-                    break
-        if hold:
-            text, self._buf = self._buf[:-hold], self._buf[-hold:]
-        else:
-            text, self._buf = self._buf, ""
-        text = self._clean(text)
-        if text:
-            out.append((self.mode, text))
-        return out
-
-    def flush(self) -> list:
-        """流结束：吐出持有缓冲（剥标记后）。"""
-        out = []
-        if self._buf:
-            text = self._clean(self._buf)
-            self._buf = ""
-            if text:
-                out.append((self.mode, text))
-        return out
-
-    @classmethod
-    def _clean(cls, text: str) -> str:
-        return text.replace(cls._OPEN, "").replace(cls._CLOSE, "").replace("\x00", "")
-
-
 class MimoClient:
-    """Mimo API客户端"""
-
-    # v3 协议（2026-10 起唯一可用）。旧 /open-apis/bot/chat 固定回 event:error
-    # {"type":"text","content":"平台升级啦，请「刷新页面」畅享更好的体验！"}，不再产生任何回答。
-    API_URL = "https://aistudio.xiaomimimo.com/open-apis/react/chat"
-    LEGACY_API_URL = "https://aistudio.xiaomimimo.com/open-apis/bot/chat"
-    # fastchat 网关（2026-11 起）：ultra 系模型独占，react/chat 对其回 event:error「模型名称错误」。
-    # 请求体是老 bot/chat 形态（query + modelConfig + isEditedQuery），SSE 事件名与 react 相同。
-    FASTCHAT_API_URL = "https://aistudio.xiaomimimo.com/fastchat/open-apis/bot/chat"
-    # 主对话 HTTP 超时（秒）。默认 0 = 不限：思考+输出整条流纯透传，不设代理侧时限。
-    # 需要保护时显式设 MIMO_CLIENT_TIMEOUT=600 等。
+    API_URL = STUDIO_BASE + PATHS["chat"]
+    FASTCHAT_API_URL = STUDIO_BASE + PATHS["fastchat_chat"]
     _t = float(os.getenv("MIMO_CLIENT_TIMEOUT", "0") or "0")
     TIMEOUT = None if _t <= 0 else _t
-
-    # MiMo API 原生 SSE 事件前缀（始终在 SSE #2 输出，独立于我们的工具定义）
-    _MIMO_SSE_PREFIXES = {'webSearch', 'getTime', 'getTimeInfo', 'sessionSearch',
-                          'imageSearch', 'fileSearch', 'getLocation', 'webExtract',
-                          'getWeather', 'calculator'}
+    _DUP_ERR = "do not submit repeatedly"
+    _MIMO_SSE_PREFIXES = {
+        "webSearch", "getTime", "getTimeInfo", "sessionSearch",
+        "imageSearch", "fileSearch", "getLocation", "webExtract",
+        "getWeather", "calculator",
+    }
 
     def __init__(self, account: MimoAccount):
         self.account = account
 
+    def _url_for(self, body: dict) -> str:
+        return chat_url_for_body(body)
+
     def _create_headers(self) -> dict:
-        """创建请求头"""
-        return {
-            "Accept": "*/*",
-            "Content-Type": "application/json",
-            "Origin": "https://aistudio.xiaomimimo.com",
-            "Referer": "https://aistudio.xiaomimimo.com/",
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
-            "x-timezone": "Asia/Shanghai",
-        }
+        return build_headers()
 
     def _create_cookies(self) -> dict:
-        """创建Cookies"""
-        return {
-            "serviceToken": self.account.service_token,
-            "userId": self.account.user_id,
-            "xiaomichatbot_ph": self.account.xiaomichatbot_ph,
-        }
+        return build_cookies_from_account(self.account)
 
-    def _create_request_body(self, query: str, thinking: bool, model: str = "mimo-v2.5-pro", multi_medias: list = None, attachments: list = None, conversation_id: str = None, temperature: float = None, top_p: float = None, reasoning_effort: str = None, fastchat: bool = False) -> dict:
-        """创建请求体。temperature/topP/reasoning_effort 仅在显式传入时带上；仅 thinking 且无档位时默认 high。
-        fastchat=True 时按老 bot/chat 形态补 isEditedQuery 字段。"""
-        model_config = {
-            "enableThinking": thinking,
-            "webSearchStatus": "disabled",
-            "model": model,
-        }
-        if temperature is not None:
-            model_config["temperature"] = temperature
-        if top_p is not None:
-            model_config["topP"] = top_p
-        if reasoning_effort:
-            model_config["reasoning_effort"] = reasoning_effort
-        elif thinking:
-            model_config["reasoning_effort"] = "high"
-        body = {
-            "msgId": uuid.uuid4().hex[:32],
-            "conversationId": conversation_id or uuid.uuid4().hex[:32],
-            "query": query,
-            "modelConfig": model_config,
-            "multiMedias": multi_medias or [],
-            "attachments": attachments or []
-        }
-        if fastchat:
-            body["isEditedQuery"] = False
-        return body
+    def _create_request_body(
+        self,
+        query: str,
+        thinking: bool,
+        model: str = "mimo-v2.5-pro",
+        multi_medias: list = None,
+        attachments: list = None,
+        conversation_id: str = None,
+        temperature: float = None,
+        top_p: float = None,
+        reasoning_effort: str = None,
+    ) -> dict:
+        return build_chat_body(
+            query,
+            thinking=thinking,
+            model=model,
+            multi_medias=multi_medias,
+            attachments=attachments,
+            conversation_id=conversation_id,
+            temperature=temperature,
+            top_p=top_p,
+            reasoning_effort=reasoning_effort,
+        )
 
-    async def call_api(self, query: str, thinking: bool = False, model: str = "mimo-v2.5-pro", multi_medias: list = None, attachments: list = None, conversation_id: str = None, reasoning_effort: str = None) -> Tuple[str, str, dict]:
-        """调用Mimo API（非流式），带重试"""
+    @staticmethod
+    def _normalize_usage(data):
+        return normalize_usage(data)
+
+    @staticmethod
+    def _error_text(raw: str, parsed=None) -> str:
+        return extract_error_text(raw, parsed)
+
+    @classmethod
+    def _raise_sse_error(cls, text: str):
+        raise MimoApiError(429 if cls._DUP_ERR in (text or "") else 502, text)
+
+    async def _iter_sse_events(self, response):
+        parser = MimoSSEParser()
+
+        async def chunks():
+            if hasattr(response, "aiter_text"):
+                async for chunk in response.aiter_text():
+                    yield chunk
+            else:
+                async for line in response.aiter_lines():
+                    yield line + "\n"
+
+        async for chunk in chunks():
+            for ev in parser.feed(chunk):
+                yield ev.kind, ev.value
+            if parser._done:
+                break
+        for ev in parser.finish():
+            yield ev.kind, ev.value
+
+    async def _call_api_once(
+        self,
+        query: str,
+        thinking: bool = False,
+        model: str = "mimo-v2.5-pro",
+        multi_medias: list = None,
+        attachments: list = None,
+        conversation_id: str = None,
+        reasoning_effort: str = None,
+        temperature: float = None,
+        top_p: float = None,
+    ) -> Tuple[str, str, dict, list]:
+        body = self._create_request_body(
+            query, thinking, model, multi_medias, attachments,
+            conversation_id, temperature=temperature, top_p=top_p,
+            reasoning_effort=reasoning_effort,
+        )
+        async with httpx.AsyncClient(timeout=self.TIMEOUT) as client:
+            response = await client.post(
+                self._url_for(body),
+                params=build_params(self.account.xiaomichatbot_ph),
+                headers=self._create_headers(),
+                cookies=self._create_cookies(),
+                json=body,
+            )
+            if response.status_code != 200:
+                raise MimoApiError(response.status_code, response.text)
+            events = []
+            async for kind, value in self._iter_sse_events(response):
+                events.append(NormalizedEvent(kind, value))
+            agg = aggregate_chat_events(events)
+            return agg["content"], agg["thinking"], agg["usage"], agg["citations"]
+
+    async def call_api(
+        self,
+        query: str,
+        thinking: bool = False,
+        model: str = "mimo-v2.5-pro",
+        multi_medias: list = None,
+        attachments: list = None,
+        conversation_id: str = None,
+        reasoning_effort: str = None,
+        temperature: float = None,
+        top_p: float = None,
+    ) -> Tuple[str, str, dict, list]:
         last_error = None
         for attempt in range(MAX_RETRIES):
             try:
-                return await self._call_api_once(query, thinking, model, multi_medias, attachments, conversation_id, reasoning_effort)
+                return await self._call_api_once(
+                    query, thinking, model, multi_medias, attachments,
+                    conversation_id, reasoning_effort, temperature, top_p,
+                )
             except MimoApiError as e:
                 last_error = e
                 if e.status_code in (401, 403, 404):
                     raise
                 if attempt < MAX_RETRIES - 1:
-                    delay = min(RETRY_BASE_DELAY * (2 ** attempt), RETRY_MAX_DELAY)
+                    if self._DUP_ERR in str(e.response_body):
+                        delay = [12, 25][min(attempt, 1)]
+                    else:
+                        delay = min(RETRY_BASE_DELAY * (2 ** attempt), RETRY_MAX_DELAY)
                     print(f"[Retry] {attempt+1}/{MAX_RETRIES} failed ({e.status_code}), retry in {delay}s...")
                     await asyncio.sleep(delay)
             except Exception as e:
                 last_error = e
                 if attempt < MAX_RETRIES - 1:
                     delay = min(RETRY_BASE_DELAY * (2 ** attempt), RETRY_MAX_DELAY)
-                    print(f"[Retry] {attempt+1}/{MAX_RETRIES} failed ({e}), retry in {delay}s...")
+                    print(f"[Retry] {attempt+1}/{MAX_RETRIES} failed ({e}) in {delay}s...")
                     await asyncio.sleep(delay)
         raise last_error
 
-    async def _call_api_once(self, query: str, thinking: bool = False, model: str = "mimo-v2.5-pro", multi_medias: list = None, attachments: list = None, conversation_id: str = None, reasoning_effort: str = None) -> Tuple[str, str, dict]:
-        """
-        调用Mimo API（非流式）单次执行
-
-        Args:
-            conversation_id: 复用现有 MiMo 会话 ID（None=新建）
-
-        Returns:
-            (content, think_content, usage)
-        """
-        fastchat = _use_fastchat(model)
-        body = self._create_request_body(query, thinking, model, multi_medias, attachments, conversation_id, reasoning_effort=reasoning_effort, fastchat=fastchat)
-
-        async with httpx.AsyncClient(timeout=self.TIMEOUT) as client:
-            response = await client.post(
-                self.FASTCHAT_API_URL if fastchat else self.API_URL,
-                params={"xiaomichatbot_ph": self.account.xiaomichatbot_ph},
-                headers=self._create_headers(),
-                cookies=self._create_cookies(),
-                json=body
-            )
-
-            if response.status_code != 200:
-                raise MimoApiError(response.status_code, response.text)
-
-            content_parts = []
-            think_parts = []
-            citations = []
-            usage = {"promptTokens": 0, "completionTokens": 0}
-            splitter = FastchatSplitter() if fastchat else None
-
-            async for event, payload in self._iter_events(response):
-                if event == "error":
-                    raise MimoApiError(502, json.dumps(payload, ensure_ascii=False))
-                if event == "message" and isinstance(payload, dict):
-                    if fastchat:
-                        for mode, text in self._fastchat_message(payload, splitter):
-                            (think_parts if mode == "reasoning" else content_parts).append(text)
-                    else:
-                        think_parts.append(payload.get("reasoningContent") or "")
-                        content_parts.append(payload.get("content") or "")
-                elif event in ("search", "web_search"):
-                    citations = self._search_results(payload) or citations
-                elif isinstance(payload, dict) and "promptTokens" in payload:
-                    usage = {
-                        "promptTokens": payload.get("promptTokens", 0),
-                        "completionTokens": payload.get("completionTokens", 0),
-                        "totalTokens": payload.get("totalTokens", 0),
-                        "nativeUsage": payload.get("nativeUsage", {}),
-                    }
-
-            if fastchat:
-                for mode, text in self._fastchat_flush(splitter):
-                    (think_parts if mode == "reasoning" else content_parts).append(text)
-
-            # v3 把思考与正文分成两个字段；老式 <think> 标签仅作兜底
-            full_content = "".join(content_parts).replace("\x00", "")
-            think_content = "".join(think_parts).replace("\x00", "")
-            if not think_content:
-                full_content, think_content = self._parse_think_tags(full_content)
-
-            return full_content, think_content, usage, citations
-
-    @staticmethod
-    def _fastchat_message(payload: dict, splitter: "FastchatSplitter"):
-        """fastchat message → (mode, text) 序列。上游忽略 enableThinking 总会思考，思考段照常下发。"""
-        ptype = payload.get("type")
-        if ptype in ("thinking", "reasoning") or payload.get("reasoningContent"):
-            yield "reasoning", payload.get("reasoningContent") or payload.get("content") or ""
-            return
-        for mode, text in splitter.feed(payload.get("content") or ""):
-            if text:
-                yield mode, text
-
-    @staticmethod
-    def _fastchat_flush(splitter: "FastchatSplitter"):
-        """fastchat 流结束：吐出拆分器持有的尾部缓冲。"""
-        for mode, text in splitter.flush():
-            if text:
-                yield mode, text
-
-    @staticmethod
-    def _search_results(payload) -> list:
-        """从 web_search 事件里取检索结果列表（事件形状随上游而变，缺字段返回空）。
-
-        上游形状：{"toolCalls":[{name,arguments}], "responses":[{id,name,responseData:"<json str>"}]}
-        responseData 是 JSON 字符串，解析后为 [{url,title,summary,datePublished,...}]。
-        """
-        if isinstance(payload, list):
-            return payload
-        if not isinstance(payload, dict):
-            return []
-        for item in payload.get("responses") or []:
-            raw = item.get("responseData") if isinstance(item, dict) else None
-            if isinstance(raw, str) and raw.strip().startswith("["):
-                try:
-                    data = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(data, list):
-                    return data
-        return []
-
-    @staticmethod
-    async def _iter_events(response):
-        """解析 v3 SSE：`id:` / `event:` / `data:` 三段式，按事件名逐个产出。
-
-        事件名：dialogId / message / usage / finish / search / error。
-        `data:[DONE]` 直接结束；解析失败的行丢弃。
-        """
-        event = None
-        async for line in response.aiter_lines():
-            line = line.strip()
-            if not line:
-                continue
-            if line.startswith("event:"):
-                event = line[6:].strip()
-                continue
-            if not line.startswith("data:"):
-                continue
-            raw = line[5:].strip()
-            if not raw:
-                continue
-            if raw == "[DONE]":
-                return
+    async def stream_api(
+        self,
+        query: str,
+        thinking: bool = False,
+        model: str = "mimo-v2.5-pro",
+        multi_medias: list = None,
+        attachments: list = None,
+        conversation_id: str = None,
+        reasoning_effort: str = None,
+        temperature: float = None,
+        top_p: float = None,
+    ) -> AsyncIterator[dict]:
+        emitted_any = 0
+        for attempt in range(3):
             try:
-                payload = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            yield (event or "message"), payload
-            event = None
+                async for item in self._stream_attempt(
+                    query, thinking, model, multi_medias, attachments,
+                    conversation_id, reasoning_effort, temperature, top_p,
+                ):
+                    emitted_any += 1
+                    yield item
+                return
+            except MimoApiError as e:
+                if (
+                    self._DUP_ERR in str(e.response_body)
+                    and emitted_any == 0 and attempt < 2
+                ):
+                    delay = [12, 25][attempt]
+                    print(f"[Retry-stream] dup error, retry in {delay}s (attempt {attempt+1}/3)")
+                    await asyncio.sleep(delay)
+                    continue
+                raise
 
-    async def stream_api(self, query: str, thinking: bool = False, model: str = "mimo-v2.5-pro", multi_medias: list = None, attachments: list = None, conversation_id: str = None, reasoning_effort: str = None) -> AsyncIterator[dict]:
-        """
-        调用Mimo API（流式，v3 协议）
-
-        Yields:
-            {"type":"text","content":...}      正文增量
-            {"type":"reasoning","content":...} 思考增量（上游 reasoningContent）
-            {"type":"usage", ...}              用量
-            {"type":"citations","data":[...]}  搜索结果（webSearch 开启时）
-        """
-        fastchat = _use_fastchat(model)
-        body = self._create_request_body(query, thinking, model, multi_medias, attachments, conversation_id, reasoning_effort=reasoning_effort, fastchat=fastchat)
-
+    async def _stream_attempt(
+        self,
+        query, thinking, model, multi_medias, attachments,
+        conversation_id, reasoning_effort, temperature=None, top_p=None,
+    ):
+        body = self._create_request_body(
+            query, thinking, model, multi_medias, attachments,
+            conversation_id, temperature=temperature, top_p=top_p,
+            reasoning_effort=reasoning_effort,
+        )
+        state = ThinkStreamState()
         async with httpx.AsyncClient(timeout=self.TIMEOUT) as client:
             async with client.stream(
                 "POST",
-                self.FASTCHAT_API_URL if fastchat else self.API_URL,
-                params={"xiaomichatbot_ph": self.account.xiaomichatbot_ph},
+                self._url_for(body),
+                params=build_params(self.account.xiaomichatbot_ph),
                 headers=self._create_headers(),
                 cookies=self._create_cookies(),
-                json=body
+                json=body,
             ) as response:
                 if response.status_code != 200:
                     error_body = await response.aread()
                     raise MimoApiError(response.status_code, error_body.decode(errors="replace"))
-
-                splitter = FastchatSplitter() if fastchat else None
-
-                async for event, payload in self._iter_events(response):
-                    if event == "error":
-                        raise MimoApiError(502, json.dumps(payload, ensure_ascii=False))
-                    if event == "message" and isinstance(payload, dict):
-                        if fastchat:
-                            for mode, text in self._fastchat_message(payload, splitter):
-                                yield {"type": mode, "content": text}
-                        else:
-                            reasoning = payload.get("reasoningContent")
-                            if reasoning:
-                                yield {"type": "reasoning", "content": reasoning}
-                            text = payload.get("content")
-                            if text:
-                                yield {"type": "text", "content": text}
-                    elif event in ("search", "web_search"):
-                        results = self._search_results(payload)
-                        if results:
-                            yield {"type": "citations", "data": results}
-                    elif isinstance(payload, dict) and "promptTokens" in payload:
-                        yield {"type": "usage", "promptTokens": payload.get("promptTokens", 0),
-                               "completionTokens": payload.get("completionTokens", 0),
-                               "totalTokens": payload.get("totalTokens", 0),
-                               "nativeUsage": payload.get("nativeUsage", {})}
-
-                if fastchat:
-                    for mode, text in self._fastchat_flush(splitter):
-                        yield {"type": mode, "content": text}
+                async for kind, value in self._iter_sse_events(response):
+                    if kind == "usage":
+                        yield {"type": "usage", **value}
+                    elif kind == "citations":
+                        yield {"type": "citations", "data": value}
+                    elif kind in ("reasoning", "text"):
+                        for item in state.feed(kind, value):
+                            yield item
+                    elif kind == "control":
+                        cname, cval = value if isinstance(value, tuple) and len(value) == 2 else ("", value)
+                        if cname in ("sensitive_query", "sensitive_title") and isinstance(cval, dict):
+                            ctext = cval.get("content")
+                            if isinstance(ctext, str) and ctext.strip():
+                                for item in state.feed("text", ctext):
+                                    yield item
+                    elif kind == "finish":
+                        break
+                for item in state.close():
+                    yield item
 
     @staticmethod
     def _parse_think_tags(text: str) -> Tuple[str, str]:
-        """
-        解析think标签
+        return split_think_tags(text)
 
-        Returns:
-            (content, think_content)
-        """
-        start = text.find("<think>")
-        if start == -1:
-            return text, ""
 
-        end = text.find("</think>")
-        if end == -1:
-            return text, ""
+    async def _request_json(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        params: dict = None,
+        timeout: float = 60,
+        follow_redirects: bool = False,
+    ):
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.request(
+                method,
+                STUDIO_BASE + path,
+                params=params,
+                headers=self._create_headers(),
+                cookies=self._create_cookies(),
+                json=body,
+                follow_redirects=follow_redirects,
+            )
+        return resp
 
-        think_content = text[start + 7:end]
-        content = text[end + 8:]
-        return content, think_content
+    async def _json_ok(self, method: str, path: str, body: Any = None, params: dict = None, timeout: float = 60):
+        resp = await self._request_json(method, path, body=body, params=params, timeout=timeout)
+        if resp.status_code != 200:
+            raise MimoApiError(resp.status_code, resp.text)
+        return parse_json_body(resp.text)
 
     async def delete_conversations(self, conversation_ids: list) -> bool:
-        """删除 MiMo 服务端对话记录。
-
-        Args:
-            conversation_ids: 要删除的 conversation_id 列表
-
-        Returns:
-            True 表示全部删除成功
-        """
         if not conversation_ids:
             return True
-        url = "https://aistudio.xiaomimimo.com/open-apis/chat/conversation/delete"
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                resp = await client.post(
-                    url,
-                    params={"xiaomichatbot_ph": self.account.xiaomichatbot_ph},
-                    headers=self._create_headers(),
-                    cookies=self._create_cookies(),
-                    json=conversation_ids,
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    return data.get("code") == 0
-                print(f"[Cleanup] MiMo delete failed: HTTP {resp.status_code}")
-                return False
+            resp = await self._request_json(
+                "POST",
+                PATHS["conversation_delete"],
+                body=build_conversation_delete_body(conversation_ids),
+                params=build_params(self.account.xiaomichatbot_ph),
+                timeout=30,
+            )
+            if resp.status_code == 200:
+                return parse_conversation_delete(resp.text)
+            print(f"[Cleanup] MiMo delete failed: HTTP {resp.status_code}")
+            return False
         except Exception as e:
             print(f"[Cleanup] MiMo delete error: {e}")
             return False
+
+    async def get_config(self, fastchat: bool = False):
+        path = PATHS["fastchat_bot_config"] if fastchat else PATHS["bot_config"]
+        return await self._json_ok("GET", path, timeout=20)
+
+    async def get_user_info(self) -> dict:
+        data = await self._json_ok(
+            "GET", PATHS["user_mi_get"],
+            params=build_params(self.account.xiaomichatbot_ph),
+        )
+        return parse_user_info(data)
+
+    async def get_sign_key(self) -> dict:
+        resp = await self._request_json(
+            "GET", PATHS["user_sign_key"],
+            params=build_params(self.account.xiaomichatbot_ph),
+        )
+        if resp.status_code != 200:
+            raise MimoApiError(resp.status_code, resp.text)
+        out = parse_sign_key(resp.text)
+        out["server_time"] = resp.headers.get("x-server-time", "")
+        return out
+
+    async def get_login_url(self) -> str:
+        resp = await self._request_json(
+            "GET", PATHS["gen_login_url"],
+            params=build_params(self.account.xiaomichatbot_ph),
+            follow_redirects=False,
+        )
+        url = parse_login_url_response(resp.status_code, resp.headers, resp.text)
+        if not url and resp.status_code >= 400:
+            raise MimoApiError(resp.status_code, resp.text)
+        return url
+
+    async def logout(self):
+        resp = await self._request_json(
+            "POST", PATHS["user_logout"],
+            params=build_params(self.account.xiaomichatbot_ph),
+        )
+        return parse_json_body(resp.text)
+
+    async def get_ws_ticket(self) -> str:
+        data = await self._json_ok(
+            "GET", PATHS["ws_ticket"],
+            params=build_params(self.account.xiaomichatbot_ph),
+        )
+        return str(((data or {}).get("data") or {}).get("ticket") or "")
+
+    async def save_conversation(self, conversation_id: str, title: str = "新对话", conv_type: str = "chat") -> dict:
+        data = await self._json_ok(
+            "POST", PATHS["conversation_save"],
+            body=build_conversation_save_body(conversation_id, title, conv_type),
+            params=build_params(self.account.xiaomichatbot_ph),
+        )
+        return parse_conversation_save(data)
+
+    async def gen_upload_info(self, file_name: str, md5: str) -> dict:
+        data = await self._json_ok(
+            "POST", PATHS["resource_upload_info"],
+            body=build_upload_info_body(file_name, md5),
+            params=build_params(self.account.xiaomichatbot_ph),
+        )
+        return parse_upload_info(data)
+
+    async def parse_resource(self, file_url: str, object_name: str, model: str) -> dict:
+        params = build_resource_parse_params(
+            file_url, object_name, model, self.account.xiaomichatbot_ph
+        )
+        data = await self._json_ok(
+            "POST", PATHS["resource_parse"], body={}, params=params,
+        )
+        return parse_resource_parse(data)
+
+    async def tts_generate(
+        self,
+        conversation_id: str,
+        msg_id: str,
+        user_content: str,
+        text: str,
+        audio_config: dict,
+        model_code: str,
+    ) -> str:
+        data = await self._json_ok(
+            "POST", PATHS["tts_generate"],
+            body=build_tts_generate_body(
+                conversation_id, msg_id, user_content, text, audio_config, model_code
+            ),
+            params=build_params(self.account.xiaomichatbot_ph),
+        )
+        return parse_tts_generate(data)
+
+    async def tts_status(self, task_id: str) -> dict:
+        data = await self._json_ok(
+            "GET", PATHS["tts_status"],
+            params=build_params(self.account.xiaomichatbot_ph, taskId=str(task_id)),
+        )
+        return parse_tts_status(data)
+
+    async def asr_recognize(
+        self,
+        conversation_id: str,
+        msg_id: str,
+        audio_url: str,
+        language: str = "auto",
+        model_code: str = "mimo-v2.5-asr",
+    ) -> str:
+        data = await self._json_ok(
+            "POST", PATHS["asr_recognize"],
+            body=build_asr_recognize_body(
+                conversation_id, msg_id, audio_url, language, model_code
+            ),
+            params=build_params(self.account.xiaomichatbot_ph),
+            timeout=120,
+        )
+        return parse_tts_generate(data)
+
+    async def asr_status(self, task_id: str) -> dict:
+        data = await self._json_ok(
+            "GET", PATHS["asr_status"],
+            params=build_params(self.account.xiaomichatbot_ph, taskId=str(task_id)),
+        )
+        return parse_asr_status(data)
+

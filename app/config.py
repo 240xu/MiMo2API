@@ -5,6 +5,7 @@
 旧明文配置可直接加载，下次 save 自动升级为密文。
 """
 
+import hashlib
 import json
 import os
 import threading
@@ -16,9 +17,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 DEFAULT_API_KEYS = "sk-mimo"
 DEFAULT_ADMIN_PASSWORD = "admin"
-# 默认非透传：两档都是轻量注入（tools JSON + 最小 MiMoML 规则），非透传额外附可用工具清单，
-# 实测工具调用遵守率 5/5（透传 3/5）——工具场景以非透传为默认档
-DEFAULT_TOOLS_PASSTHROUGH = False
+DEFAULT_TOOLS_PASSTHROUGH = True
 DEFAULT_COMPRESSION_MODE = "compress"
 
 ENC_PREFIX = "enc:v1:"
@@ -55,7 +54,9 @@ class SecretBox:
             return ""
         if isinstance(plaintext, str) and plaintext.startswith(ENC_PREFIX):
             return plaintext  # already encrypted
-        token = self._load_or_create().encrypt(plaintext.encode("utf-8")).decode("ascii")
+        token = (
+            self._load_or_create().encrypt(plaintext.encode("utf-8")).decode("ascii")
+        )
         return ENC_PREFIX + token
 
     def decrypt(self, value: str) -> str:
@@ -63,7 +64,7 @@ class SecretBox:
             return ""
         if not isinstance(value, str) or not value.startswith(ENC_PREFIX):
             return value  # legacy plaintext
-        blob = value[len(ENC_PREFIX):].encode("ascii")
+        blob = value[len(ENC_PREFIX) :].encode("ascii")
         try:
             return self._load_or_create().decrypt(blob).decode("utf-8")
         except (InvalidToken, Exception) as e:
@@ -74,6 +75,7 @@ class SecretBox:
 @dataclass
 class MimoAccount:
     """Mimo账号配置（内存中为明文）"""
+
     service_token: str
     user_id: str
     xiaomichatbot_ph: str
@@ -85,10 +87,16 @@ class MimoAccount:
         """API / UI 用：不回传完整 token。"""
         d = asdict(self)
         st = self.service_token or ""
-        d["token_masked"] = (st[:16] + "..." + st[-6:]) if len(st) > 22 else ("***" if st else "")
+        d["token_masked"] = (
+            (st[:16] + "..." + st[-6:]) if len(st) > 22 else ("***" if st else "")
+        )
         d.pop("service_token", None)
         d.pop("xiaomichatbot_ph", None)
         return d
+
+    def to_dict(self) -> dict:
+        """兼容旧管理接口（/api/parse-curl 等）：返回完整字段。"""
+        return asdict(self)
 
     def to_storage_dict(self, box: SecretBox) -> dict:
         """落盘用：敏感字段加密。"""
@@ -105,6 +113,7 @@ class MimoAccount:
 @dataclass
 class Config:
     """应用配置（内存明文）"""
+
     api_keys: str = DEFAULT_API_KEYS
     admin_password: str = DEFAULT_ADMIN_PASSWORD
     mimo_accounts: List[MimoAccount] = None
@@ -169,15 +178,18 @@ class ConfigManager:
         try:
             data = json.loads(self.config_file.read_text(encoding="utf-8"))
             accounts = [
-                _decrypt_account(acc, self.box)
-                for acc in data.get("mimo_accounts", [])
+                _decrypt_account(acc, self.box) for acc in data.get("mimo_accounts", [])
             ]
             self.config = Config(
                 api_keys=data.get("api_keys", DEFAULT_API_KEYS),
-                admin_password=self.box.decrypt(data.get("admin_password", DEFAULT_ADMIN_PASSWORD)),
+                admin_password=self.box.decrypt(
+                    data.get("admin_password", DEFAULT_ADMIN_PASSWORD)
+                ),
                 mimo_accounts=accounts,
                 models=data.get("models", []),
-                tools_passthrough=data.get("tools_passthrough", DEFAULT_TOOLS_PASSTHROUGH),
+                tools_passthrough=data.get(
+                    "tools_passthrough", DEFAULT_TOOLS_PASSTHROUGH
+                ),
                 compression_mode=data.get("compression_mode", DEFAULT_COMPRESSION_MODE),
             )
             # 明文 → 密文迁移
@@ -225,9 +237,43 @@ class ConfigManager:
         with self.lock:
             if not self.config.mimo_accounts:
                 return None
-            account = self.config.mimo_accounts[self.account_idx % len(self.config.mimo_accounts)]
+            _accs = [a for a in self.config.mimo_accounts if a.is_valid] or self.config.mimo_accounts
+            account = _accs[self.account_idx % len(_accs)]
             self.account_idx += 1
             return account
+
+    def get_account_for_messages(self, messages) -> Optional[MimoAccount]:
+        """按首条非 system 消息哈希钉账号。
+
+        会话续接依赖「同一 conversationId + 同一账号」（MiMo 会话绑定账号），
+        轮询选号会让续接命中率≈1/池大小（17 池实测 0/8），多轮全量重发。
+        改为按对话开头哈希选号：同一会话跨轮固定同账号，续接命中≈100%，
+        多轮成本从线性降为常数；哈希分布均匀，负载仍近似均衡。
+        无消息/空池时回退轮询。
+        """
+        key = ""
+        for m in messages or []:
+            if isinstance(m, dict):
+                role = m.get("role", "")
+                content = m.get("content")
+            else:
+                role = getattr(m, "role", "")
+                content = getattr(m, "content", None)
+            if role == "system":
+                continue
+            key = f"{role}:{str(content)[:200]}"
+            break
+        if not key:
+            return self.get_next_account()
+        with self.lock:
+            accounts = self.config.mimo_accounts or []
+            if not accounts:
+                return None
+            _valid = [a for a in accounts if a.is_valid]
+            if _valid:
+                accounts = _valid
+            h = int(hashlib.sha256(key.encode()).hexdigest()[:16], 16)
+            return accounts[h % len(accounts)]
 
     def update_config(self, new_config: dict):
         """局部更新。敏感字段传入 *** / enc: / 空 时保留原值；未传入的键也保留。"""
@@ -236,22 +282,32 @@ class ConfigManager:
                 old_by_uid = {a.user_id: a for a in self.config.mimo_accounts}
                 accounts = []
                 for acc in new_config.get("mimo_accounts") or []:
-                    fields = {k: v for k, v in acc.items() if k in MimoAccount.__dataclass_fields__}
+                    fields = {
+                        k: v
+                        for k, v in acc.items()
+                        if k in MimoAccount.__dataclass_fields__
+                    }
                     st = fields.get("service_token", "")
                     uid = fields.get("user_id", "")
                     ph = fields.get("xiaomichatbot_ph", "")
                     prev = old_by_uid.get(uid)
                     if prev:
-                        if st in ("***", "", None) or (isinstance(st, str) and st.startswith(ENC_PREFIX)):
+                        if st in ("***", "", None) or (
+                            isinstance(st, str) and st.startswith(ENC_PREFIX)
+                        ):
                             fields["service_token"] = prev.service_token
-                        if ph in ("***", "", None) or (isinstance(ph, str) and ph.startswith(ENC_PREFIX)):
+                        if ph in ("***", "", None) or (
+                            isinstance(ph, str) and ph.startswith(ENC_PREFIX)
+                        ):
                             fields["xiaomichatbot_ph"] = prev.xiaomichatbot_ph
                     accounts.append(MimoAccount(**fields))
             else:
                 accounts = self.config.mimo_accounts
 
             pw = new_config.get("admin_password", self.config.admin_password)
-            if pw in ("***", "", None) or (isinstance(pw, str) and pw.startswith(ENC_PREFIX)):
+            if pw in ("***", "", None) or (
+                isinstance(pw, str) and pw.startswith(ENC_PREFIX)
+            ):
                 pw = self.config.admin_password
 
             self.config = Config(
@@ -259,8 +315,12 @@ class ConfigManager:
                 admin_password=pw,
                 mimo_accounts=accounts,
                 models=new_config.get("models", self.config.models),
-                tools_passthrough=new_config.get("tools_passthrough", self.config.tools_passthrough),
-                compression_mode=new_config.get("compression_mode", self.config.compression_mode),
+                tools_passthrough=new_config.get(
+                    "tools_passthrough", self.config.tools_passthrough
+                ),
+                compression_mode=new_config.get(
+                    "compression_mode", self.config.compression_mode
+                ),
             )
             self.save()
 

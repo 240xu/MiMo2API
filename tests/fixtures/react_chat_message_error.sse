@@ -1,0 +1,3 @@
+event:message
+data:{"messageType":"error","content":"rate limit"}
+

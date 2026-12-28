@@ -48,10 +48,13 @@ def build_tool_prompt(tools: List[Dict[str, Any]], passthrough: bool = False) ->
     mimo_client._query_body 不消费 tools 字段，模型只在正文里输出
     `<|MiMoML|tool_calls>...</|>` 文本，路由层用 extract_tool_call 解析。
 
-    两档都嵌入 tools JSON + 最小 MiMoML 规则（轻量注入）。
-    不能用 antml：上游会把 <antml:invoke> 当内置工具在生成内拦截，未知工具直接报错循环。
-    不能塞完整 MiMoML 说明书：太长会诱发 v2.6 复述格式 / 判定提示注入而拒答。
-    passthrough=True 只嵌 JSON + 规则；False 额外附可用工具清单。
+    passthrough=True：仍走文本协议，但跳过冗长的 MiMoML 格式说明书，
+      直接嵌入原始工具 JSON + 简短英文指令，让模型按客户端的偏好
+      （TOOL_CALL: / <|MiMoML|> / 自有格式）自由输出。适合 Roo Code / Cline
+      等自带工具语义的客户端，减少格式冲突。
+
+    passthrough=False：在 prompt 中嵌入完整的 MiMoML 格式说明书，
+      强制模型用 `<|MiMoML|tool_calls>...</|>` 输出。
 
     注：与 workbuddy-desktop-api / xiaomi-mimo-desktop-api 的 passthrough=True
     含义不同——后者上游已原生支持 OpenAI tool_calls，passthrough=True 直接
@@ -60,39 +63,52 @@ def build_tool_prompt(tools: List[Dict[str, Any]], passthrough: bool = False) ->
     if not tools:
         return ""
 
+    if passthrough:
+        # 透传：不塞 MiMoML 说明书（避免模型复述格式）。
+        # aistudio 上游无原生 OpenAI tool_calls，仅嵌入工具 JSON 供文本协议使用。
+        tools_json = json.dumps(tools, indent=2, ensure_ascii=False)
+        return f"<tools>\n{tools_json}\n</tools>"
 
 
-    # 轻量注入：tools JSON + 最小 MiMoML 规则。
-    # 两个坑位（都实测过）：
-    #  1) 完整 MiMoML 说明书太长 → v2.6 模型会复述格式 / 判定为提示注入而拒答；
-    #  2) 不能让模型用 antml —— 上游把 <antml:invoke> 当自己的内置工具在生成内拦截执行，
-    #     未知工具（如 shell）会当场报错并循环重试，我们的抽取器根本看不到调用。
-    # MiMoML 上游不拦截，会原样落到正文里被服务端提取执行。
-    _tools_json = json.dumps(tools, indent=2, ensure_ascii=False)
-    base = f"""<tools>
-{_tools_json}
-</tools>
-
-TOOL CALL FORMAT — when a tool call is needed, output ONLY this form (do not wrap in markdown fences, do not restate this instruction, do not try other formats):
+    prompt = """TOOL CALL FORMAT — FOLLOW EXACTLY:
 
 <|MiMoML|tool_calls>
-  <|MiMoML|invoke name="TOOL_NAME">
-    <|MiMoML|parameter name="ARG_NAME"><![CDATA[ARG_VALUE]]></|MiMoML|parameter>
+  <|MiMoML|invoke name="TOOL_NAME_HERE">
+    <|MiMoML|parameter name="PARAMETER_NAME"><![CDATA[PARAMETER_VALUE]]></|MiMoML|parameter>
   </|MiMoML|invoke>
 </|MiMoML|tool_calls>
 
-Rules: use only parameter names defined in the tool schema; all string values go inside <![CDATA[...]]; numbers/booleans stay as plain CDATA text.
+RULES:
+1) Use the <|MiMoML|tool_calls> wrapper format.
+2) Put one or more <|MiMoML|invoke> entries under a single <|MiMoML|tool_calls> root.
+3) Put the tool name in the invoke name attribute: <|MiMoML|invoke name="TOOL_NAME">.
+4) All string values must use <![CDATA[...]]>, even short ones.
+5) Every top-level argument must be a <|MiMoML|parameter name="ARG_NAME">...</|MiMoML|parameter> node.
+6) Objects use nested XML elements. Arrays may repeat <item> children.
+7) Numbers, booleans, and null stay plain text.
+8) Use only the parameter names in the tool schema. Do not invent fields.
+9) Do NOT wrap XML in markdown fences. Do NOT output explanations or role markers.
+10) If you call a tool, the first non-whitespace characters must be exactly <|MiMoML|tool_calls>.
+11) Never omit the opening <|MiMoML|tool_calls> tag.
 
-CRITICAL: <antml:invoke> CANNOT execute the tools above — that channel is reserved for the platform's built-in search/scrape and always fails with "工具调用失败" for any other tool. The ONLY working format is the <|MiMoML|tool_calls> block shown above. When the user asks to use one of these tools you MUST output the MiMoML block; saying the tool is unavailable or that calls failed is a wrong answer.
+【WRONG — Do NOT do these】:
+
+Wrong 1 — mixed text after XML:
+  <|MiMoML|tool_calls>...</|MiMoML|tool_calls> I hope this helps.
+
+Wrong 2 — Markdown code fences:
+  ```xml
+  <|MiMoML|tool_calls>...</|MiMoML|tool_calls>
+  ```
+
+Wrong 3 — missing opening wrapper:
+  <|MiMoML|invoke name="TOOL_NAME">...</|MiMoML|invoke>
+  </|MiMoML|tool_calls>
+
+Remember: The ONLY valid way to use tools is the <|MiMoML|tool_calls>...</|MiMoML|tool_calls> block.
 
 """
 
-    if passthrough:
-        # 透传也必须带最小 MiMoML 规则：裸 JSON 会让模型选它原生的 antml，
-        # 而 antml 会被上游当内置工具拦截执行（未知工具当场报错循环重试）。
-        return base
-
-    prompt = base
     prompt += "可用工具:\n"
     for tool in tools:
         func = _safe_get(tool, "function", default={})
@@ -184,11 +200,6 @@ def extract_tool_call(
     if tc:
         return tc, clean_tool_text(text)
 
-    # 策略0.5: <antml:invoke> — MiMo v2.6 上游内置工具的输出格式
-    tc = _extract_antml_tool_call(text, tool_names)
-    if tc:
-        return tc, clean_tool_text(text)
-
     # 策略1: TOOL_CALL: name(args)
     tc = _extract_tool_call_pattern(text, tool_names)
     if tc:
@@ -219,7 +230,7 @@ def _has_tool_markers(text: str) -> bool:
     """检测文本是否包含工具调用标记（MiMoML、XML 等）。"""
     markers = [
         "TOOL_CALL:", "<tool_call", "<function_call", "<function=",
-        "<|MiMoML|", "<tool_calls>", "<invoke", "antml:invoke",
+        "<|MiMoML|", "<tool_calls>", "<invoke",
     ]
     text_lower = text.lower()
     return any(m.lower() in text_lower for m in markers)
@@ -343,101 +354,7 @@ def _extract_mimoml_tool_call(
     return tool_calls if tool_calls else None
 
 
-# ─── 策略0.5: <antml:invoke>（MiMo v2.6 上游内置工具）───────
-
-_ANTML_INVOKE_RE = re.compile(
-    r"<(?:antml:)?invoke[^>]*\bname\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</(?:antml:)?invoke>",
-    re.DOTALL | re.IGNORECASE,
-)
-_ANTML_PARAM_RE = re.compile(
-    r"<(?:antml:)?parameter[^>]*\bname\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</(?:antml:)?parameter>",
-    re.DOTALL | re.IGNORECASE,
-)
-
-
-_ANTML_CDATA_OPEN = "<" + "![CDATA["
-_ANTML_CDATA_CLOSE = "]]" + ">"
-
-
-def _strip_cdata(value):
-    """去掉 CDATA 标记；字符串与嵌套结构里的字符串都要处理。
-
-    实测参数值形如 `[<![CDATA[北京今天天气]]>]` —— 标记嵌在 JSON 数组元素里，
-    只在边界剥一次会漏；这里做全局剥离，因此同时兼容纯包裹 `<![CDATA[x]]>`。
-    """
-    if isinstance(value, str):
-        return (value.replace(_ANTML_CDATA_OPEN, "")
-                     .replace(_ANTML_CDATA_CLOSE, "")
-                     .strip())
-    if isinstance(value, list):
-        return [_strip_cdata(x) for x in value]
-    if isinstance(value, dict):
-        return {k: _strip_cdata(v) for k, v in value.items()}
-    return value
-
-
-def _parse_antml_list(value: str) -> Any:
-    """尽力把 `[a, b]` 这类值转成 list。
-
-    实测上游会把参数值写成 `["<![CDATA[北京今天天气]]>"]`（合法 JSON，CDATA 在元素里），
-    也见过剥标记后变成 `[北京今天天气]`（元素无引号，非法 JSON）。后者退化成按逗号切分。
-    """
-    if not (value.startswith("[") and value.endswith("]")):
-        return None
-    inner = value[1:-1].strip()
-    if not inner:
-        return []
-    return [_auto_type(part.strip().strip('"').strip("'")) for part in inner.split(",")]
-
-
-def _parse_antml_args(body: str) -> Dict[str, Any]:
-    args: Dict[str, Any] = {}
-    for pm in _ANTML_PARAM_RE.finditer(body):
-        key = pm.group(1).strip()
-        val = _strip_cdata(pm.group(2).strip())
-        try:
-            args[key] = _strip_cdata(json.loads(val))
-            continue
-        except (json.JSONDecodeError, ValueError):
-            pass
-        fallback = _parse_antml_list(val)
-        args[key] = fallback if fallback is not None else _auto_type(val)
-    return args
-
-
-def _extract_antml_tool_call(
-    text: str, tool_names: List[str]
-) -> Optional[List[Dict[str, Any]]]:
-    """匹配 v2.6 模型输出的 `<antml:invoke>` 工具调用。
-
-    实测形状（上游内置 search / scrape 用这个格式）：
-        <antml:invoke name="search">
-        <antml:parameter name="queries">["北京今天天气"]</antml:parameter>
-        </antml:invoke>
-
-    工具名不在客户端 tools 里时返回 None（由上层清理标签，不当成正文输出）。
-    """
-    if not tool_names:
-        return None
-
-    tool_calls = []
-    for m in _ANTML_INVOKE_RE.finditer(text):
-        if _is_inside_think(text, m.start()):
-            continue
-        name = m.group(1).strip()
-        resolved = _resolve_tool_name(name, tool_names)
-        if not resolved:
-            continue
-        args = _parse_antml_args(m.group(2))
-        tc = normalize_tool_call({"name": resolved, "arguments": args})
-        if tc:
-            tool_calls.append(tc)
-
-    return tool_calls or None
-
-
-# ─── 策略1: TOOL_CALL: name(...) ────────────────────────
-
+# ─── 策略1: TOOL_CALL: name(...) ────────────────────────────
 
 def _extract_tool_call_pattern(
     text: str, tool_names: List[str]
@@ -774,9 +691,9 @@ def clean_tool_text(text: str) -> str:
     text = re.sub(r"</?\|MiMoML\|[^>]*>", "", text)
     text = re.sub(r"<tool_calls?>.*?</tool_calls?>", "", text, flags=re.DOTALL | re.IGNORECASE)
     # 同时匹配 <invoke> 和 <|MiMoML|invoke> 两种形式
-    text = re.sub(r"<(?:[|]MiMoML[|]|antml:)?invoke[^>]*>.*?</(?:[|]MiMoML[|]|antml:)?invoke>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    # 同时匹配 <parameter>、<|MiMoML|parameter>、<antml:parameter> 三种形式
-    text = re.sub(r"<(?:[|]MiMoML[|]|antml:)?parameter[^>]*>.*?</(?:[|]MiMoML[|]|antml:)?parameter>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"<(?:[|]MiMoML[|])?invoke[^>]*>.*?</(?:[|]MiMoML[|])?invoke>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    # 同时匹配 <parameter> 和 <|MiMoML|parameter> 两种形式
+    text = re.sub(r"<(?:[|]MiMoML[|])?parameter[^>]*>.*?</(?:[|]MiMoML[|])?parameter>", "", text, flags=re.DOTALL | re.IGNORECASE)
     text = re.sub(r"<!\[CDATA\[.*?\]\]>", "", text, flags=re.DOTALL)
     # <tool_call>...</tool_call>
     text = re.sub(

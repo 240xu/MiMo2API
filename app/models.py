@@ -10,6 +10,7 @@ class OpenAIMessage(BaseModel):
     content: Optional[Any] = None  # str or List[Dict] for multimodal
     tool_calls: Optional[List[Dict[str, Any]]] = None
     tool_call_id: Optional[str] = None
+    reasoning_content: Optional[str] = None  # DeepSeek 风格：非流式思考分离
 
 
 class OpenAITool(BaseModel):

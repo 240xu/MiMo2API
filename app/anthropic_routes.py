@@ -8,6 +8,7 @@ Anthropic Messages API 路由 — MiMo2API 适配层
     → build_query_from_messages() + MimoClient
   MiMo Response → OCR/Analyze → OpenAI dict → convert_response() → Anthropic Response
 """
+
 import json
 import uuid
 import time
@@ -16,7 +17,7 @@ import httpx
 import base64 as b64
 from typing import Optional, AsyncIterator
 
-from fastapi import APIRouter, HTTPException, Header, Request
+from fastapi import APIRouter, Depends, HTTPException, Header, Request
 from fastapi.responses import StreamingResponse, JSONResponse
 
 from .anthropic import (
@@ -39,10 +40,16 @@ from .batch import (
     process_batch_requests as _anthropic_process_batch_requests,
 )
 from .batch import init_batch_storage as _anthropic_init_batch_storage
-from .mimo_client import MimoClient, MimoApiError, stream_chat
+from .mimo_client import MimoClient, MimoApiError
 from .config import config_manager
 from .models import OpenAIMessage
-from .utils import build_query_from_messages, build_chunked_queries, extract_medias_from_messages, upload_media_to_mimo, upload_text_file_to_mimo
+from .utils import (
+    build_query_from_messages,
+    build_chunked_queries,
+    extract_medias_from_messages,
+    upload_media_to_mimo,
+    upload_text_file_to_mimo,
+)
 from .tool_call import extract_tool_call, get_tool_names, clean_tool_text
 from .context_compressor import compress_messages, truncate_messages, should_compress
 from .session_store import (
@@ -53,8 +60,15 @@ from .session_store import (
 from .usage_store import add_usage as _add_usage
 from .routes import (
     _strip_tool_result_blocks,
-    _strip_tool_name_prefix, _strip_mimo_prefix, _safe_flush,
+    _strip_tool_name_prefix,
+    _strip_mimo_prefix,
+    _safe_flush,
     validate_api_key,
+    _raise_if_error_content,
+    _canned_state,
+    _norm_canned,
+    _safe_aclose,
+    _fp_after_stream,
 )
 
 router = APIRouter()
@@ -136,12 +150,14 @@ def _resolve_anthropic_model(model: str) -> str:
 
     return model
 
+
 # ─── 常量 ─────────────────────────────────────────────────────
 
 THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
 
 # ─── Anthropic SSE 辅助函数 ───────────────────────────────────
+
 
 def _make_msg_id() -> str:
     return f"msg_{uuid.uuid4().hex[:24]}"
@@ -152,56 +168,82 @@ def _make_sse(event: str, data: dict) -> str:
 
 
 def _make_message_start(model: str, msg_id: str, usage: dict = None) -> str:
-    return _make_sse("message_start", {
-        "type": "message_start",
-        "message": {
-            "id": msg_id,
-            "type": "message",
-            "role": "assistant",
-            "content": [],
-            "model": model,
-            "stop_reason": None,
-            "stop_sequence": None,
-            "usage": {"input_tokens": usage.get("promptTokens", 0) if usage else 0, "output_tokens": 0},
+    return _make_sse(
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {
+                "id": msg_id,
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": model,
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {
+                    "input_tokens": usage.get("promptTokens", 0) if usage else 0,
+                    "output_tokens": 0,
+                },
+            },
         },
-    })
+    )
 
 
 def _make_cb_start(index: int, block: dict) -> str:
-    return _make_sse("content_block_start", {
-        "type": "content_block_start", "index": index, "content_block": block,
-    })
+    return _make_sse(
+        "content_block_start",
+        {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": block,
+        },
+    )
 
 
 def _make_text_delta(index: int, text: str) -> str:
-    return _make_sse("content_block_delta", {
-        "type": "content_block_delta", "index": index,
-        "delta": {"type": "text_delta", "text": text},
-    })
+    return _make_sse(
+        "content_block_delta",
+        {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "text_delta", "text": text},
+        },
+    )
 
 
 def _make_thinking_delta(index: int, text: str) -> str:
-    return _make_sse("content_block_delta", {
-        "type": "content_block_delta", "index": index,
-        "delta": {"type": "thinking_delta", "thinking": text},
-    })
+    return _make_sse(
+        "content_block_delta",
+        {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "thinking_delta", "thinking": text},
+        },
+    )
 
 
 def _make_cb_stop(index: int) -> str:
-    return _make_sse("content_block_stop", {
-        "type": "content_block_stop", "index": index,
-    })
+    return _make_sse(
+        "content_block_stop",
+        {
+            "type": "content_block_stop",
+            "index": index,
+        },
+    )
 
 
 def _make_message_delta(stop_reason: str = "end_turn", usage: dict = None) -> str:
-    return _make_sse("message_delta", {
-        "type": "message_delta",
-        "delta": {"stop_reason": stop_reason},
-        "usage": {
-            "input_tokens": usage.get("promptTokens", 0) if usage else 0,
-            "output_tokens": usage.get("completionTokens", 0) if usage else 0,
+    return _make_sse(
+        "message_delta",
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason},
+            "usage": {
+                "input_tokens": usage.get("promptTokens", 0) if usage else 0,
+                "output_tokens": usage.get("completionTokens", 0) if usage else 0,
+            },
         },
-    })
+    )
 
 
 def _make_message_stop() -> str:
@@ -210,8 +252,10 @@ def _make_message_stop() -> str:
 
 # ─── 流式转换：MiMo SSE → Anthropic SSE ───────────────────────
 
+
 class _StreamState:
     """追踪 Anthropic 流式状态。"""
+
     def __init__(self):
         self.buf = ""
         self.in_think = False
@@ -254,8 +298,9 @@ async def _anthropic_stream_think_wrapper(
     collected_tool_calls = []
     if has_tools:
         from .tool_sieve import StreamSieve
+
         sieve = StreamSieve(
-            mode='tool_call',
+            mode="tool_call",
             parse_fn=lambda text: extract_tool_call(text, tool_names),
         )
 
@@ -281,14 +326,14 @@ async def _anthropic_stream_think_wrapper(
         events = []
         if has_tools and sieve:
             for ev in sieve.feed(buf_text):
-                if ev.type == 'text':
+                if ev.type == "text":
                     clean = _strip_tool_result_blocks(ev.data)
                     clean = _strip_tool_name_prefix(clean, tool_names)
                     clean = _strip_mimo_prefix(clean)
                     clean = clean_tool_text(clean)
                     if clean:
                         events.extend(_emit_text(clean))
-                elif ev.type == 'tool_calls':
+                elif ev.type == "tool_calls":
                     collected_tool_calls.extend(ev.data)
         else:
             clean = _strip_tool_result_blocks(buf_text)
@@ -317,7 +362,7 @@ async def _anthropic_stream_think_wrapper(
                         for s in _flush_sieve(pre):
                             yield s
                     st.in_think = True
-                    st.buf = st.buf[oi + len(THINK_OPEN):]
+                    st.buf = st.buf[oi + len(THINK_OPEN) :]
                     continue
 
                 # 无 <think> → 普通文本（经 sieve）
@@ -339,13 +384,16 @@ async def _anthropic_stream_think_wrapper(
                             st.think_index = idx
                             st.think_active = True
                             st.any_think = True
-                            yield _make_cb_start(idx, {"type": "thinking", "thinking": "", "signature": ""})
+                            yield _make_cb_start(
+                                idx,
+                                {"type": "thinking", "thinking": "", "signature": ""},
+                            )
                         yield _make_thinking_delta(st.think_index, think_text)
                     if st.think_active:
                         yield _make_cb_stop(st.think_index)
                         st.think_active = False
                     st.in_think = False
-                    st.buf = st.buf[ci + len(THINK_CLOSE):]
+                    st.buf = st.buf[ci + len(THINK_CLOSE) :]
                     continue
 
                 # thinking 未闭合 → flush 安全的 thinking delta
@@ -357,7 +405,9 @@ async def _anthropic_stream_think_wrapper(
                         st.think_index = idx
                         st.think_active = True
                         st.any_think = True
-                        yield _make_cb_start(idx, {"type": "thinking", "thinking": "", "signature": ""})
+                        yield _make_cb_start(
+                            idx, {"type": "thinking", "thinking": "", "signature": ""}
+                        )
                     yield _make_thinking_delta(st.think_index, safe)
                 st.buf = keep
                 break
@@ -371,7 +421,9 @@ async def _anthropic_stream_think_wrapper(
                 st.think_index = idx
                 st.think_active = True
                 st.any_think = True
-                yield _make_cb_start(idx, {"type": "thinking", "thinking": "", "signature": ""})
+                yield _make_cb_start(
+                    idx, {"type": "thinking", "thinking": "", "signature": ""}
+                )
             yield _make_thinking_delta(st.think_index, st.buf)
             if st.think_active:
                 yield _make_cb_stop(st.think_index)
@@ -387,7 +439,7 @@ async def _anthropic_stream_think_wrapper(
     # --- 刷新 sieve 回收残留 text/tool_calls ---
     if has_tools and sieve:
         for ev in sieve.flush():
-            if ev.type == 'text':
+            if ev.type == "text":
                 clean = _strip_tool_result_blocks(ev.data)
                 clean = _strip_tool_name_prefix(clean, tool_names)
                 clean = _strip_mimo_prefix(clean)
@@ -395,7 +447,7 @@ async def _anthropic_stream_think_wrapper(
                 if clean:
                     for s in _emit_text(clean):
                         yield s
-            elif ev.type == 'tool_calls':
+            elif ev.type == "tool_calls":
                 collected_tool_calls.extend(ev.data)
 
     # --- 决定 stop_reason ---
@@ -414,12 +466,15 @@ async def _anthropic_stream_think_wrapper(
                 arguments = {}
             idx = st.next_index
             st.next_index += 1
-            yield _make_cb_start(idx, {
-                "type": "tool_use",
-                "id": tc.get("id", f"tu_{uuid.uuid4().hex[:24]}"),
-                "name": fn.get("name", ""),
-                "input": arguments,
-            })
+            yield _make_cb_start(
+                idx,
+                {
+                    "type": "tool_use",
+                    "id": tc.get("id", f"tu_{uuid.uuid4().hex[:24]}"),
+                    "name": fn.get("name", ""),
+                    "input": arguments,
+                },
+            )
             yield _make_cb_stop(idx)
     else:
         # 无工具调用：text 已在流中发出，只需关闭 text block
@@ -432,6 +487,81 @@ async def _anthropic_stream_think_wrapper(
 
 
 # ─── /v1/messages ────────────────────────────────────────────
+
+
+def _anth_sse_data(ev: str):
+    """解析 SSE 串 → (event_name, data_dict)。"""
+    name = ""
+    data = None
+    for line in ev.splitlines():
+        if line.startswith("event: "):
+            name = line[7:].strip()
+        elif line.startswith("data: "):
+            try:
+                data = json.loads(line[6:])
+            except Exception:
+                data = None
+    return name, data
+
+
+def _anth_error_sse(http: int, acc: str) -> str:
+    print(
+        f"[CannedErr] stream=anth http={http} chars={len(acc)} "
+        f"text={_norm_canned(acc)[:60]}"
+    )
+    label = "upstream busy" if http == 429 else "input too long"
+    return _make_sse(
+        "error",
+        {
+            "type": "error",
+            "error": {
+                "type": "overloaded_error" if http == 429 else "invalid_request_error",
+                "message": f"{label}: {_norm_canned(acc)[:80]}",
+            },
+        },
+    )
+
+
+async def _gate_anthropic_sse(gen):
+    """anthropic 流关口：text_delta 进罐头状态机，其余事件即刻透传。
+
+    确认罐头(繁忙/超长)时丢弃已持有的 text_delta，改发 error 事件并结束。
+    """
+    held_text = []
+    acc = ""
+    flushing = False
+    async for ev in gen:
+        if flushing:
+            yield ev
+            continue
+        name, data = _anth_sse_data(ev)
+        is_text = (
+            name == "content_block_delta"
+            and isinstance(data, dict)
+            and (data.get("delta") or {}).get("type") == "text_delta"
+        )
+        if not is_text:
+            yield ev
+            continue
+        acc += data["delta"].get("text") or ""
+        held_text.append(ev)
+        state, http, typ = _canned_state(acc)
+        if state == "hit":
+            await _safe_aclose(gen)
+            yield _anth_error_sse(http, acc)
+            return
+        if state == "live":
+            flushing = True
+            for h in held_text:
+                yield h
+            held_text.clear()
+    state, http, typ = _canned_state(acc) if acc else ("empty", None, None)
+    if state in ("hit", "hold"):
+        yield _anth_error_sse(http or 429, acc)
+        return
+    for h in held_text:
+        yield h
+
 
 @router.post("/v1/messages")
 async def anthropic_messages(
@@ -459,7 +589,7 @@ async def anthropic_messages(
     openai_tools = openai_body.get("tools", None)
 
     # ── 获取账号 ──
-    account = config_manager.get_next_account()
+    account = config_manager.get_account_for_messages(openai_messages)
     if not account:
         raise HTTPException(
             status_code=503,
@@ -478,7 +608,9 @@ async def anthropic_messages(
     tools_dict = openai_tools
 
     # ── 提取并上传图片/文件 ──
-    query_text, base64_medias, text_files, processed_msgs = extract_medias_from_messages(msgs_as_objects)
+    query_text, base64_medias, text_files, processed_msgs = (
+        extract_medias_from_messages(msgs_as_objects)
+    )
 
     # 扫描 HTTP URL 图片（Anthropic source.type="url" → image_url with HTTP URL）
     http_images = []
@@ -489,8 +621,14 @@ async def anthropic_messages(
                 for item in content:
                     if isinstance(item, dict) and item.get("type") == "image_url":
                         img_url = item.get("image_url", {})
-                        url = img_url.get("url", "") if isinstance(img_url, dict) else str(img_url)
-                        if url and (url.startswith("http://") or url.startswith("https://")):
+                        url = (
+                            img_url.get("url", "")
+                            if isinstance(img_url, dict)
+                            else str(img_url)
+                        )
+                        if url and (
+                            url.startswith("http://") or url.startswith("https://")
+                        ):
                             http_images.append(url)
 
     if http_images:
@@ -501,11 +639,13 @@ async def anthropic_messages(
                     if resp.status_code == 200:
                         img_b64 = b64.b64encode(resp.content).decode()
                         content_type = resp.headers.get("content-type", "image/jpeg")
-                        base64_medias.append({
-                            "base64": img_b64,
-                            "mimeType": content_type,
-                            "type": "image"
-                        })
+                        base64_medias.append(
+                            {
+                                "base64": img_b64,
+                                "mimeType": content_type,
+                                "type": "image",
+                            }
+                        )
                 except Exception as e:
                     print(f"[Anthropic] failed to download image URL {url}: {e}")
 
@@ -529,7 +669,9 @@ async def anthropic_messages(
 
     # ── 会话管理 ──
     conv_id, conv_is_new = _get_or_create_session(
-        account.user_id, msgs_as_objects, model,
+        account.user_id,
+        msgs_as_objects,
+        model,
     )
 
     # 续接会话时只发增量消息（MiMo 服务端已有 conversationId 上下文）
@@ -542,20 +684,21 @@ async def anthropic_messages(
         else:
             msgs_as_objects = truncate_messages(msgs_as_objects)
     if conv_is_new:
-        chunks = build_chunked_queries(
-            msgs_as_objects, tools=tools_dict
-        )
+        chunks = build_chunked_queries(msgs_as_objects, tools=tools_dict)
         query = chunks[-1]
         for warmup_query in chunks[:-1]:
             try:
-                await client.call_api(warmup_query, False, model, conversation_id=conv_id)
-                print(f"[QueryGuard] Sent warmup chunk ({len(warmup_query)} chars) to conv {conv_id[:8]}")
+                await client.call_api(
+                    warmup_query, False, model, conversation_id=conv_id
+                )
+                print(
+                    f"[QueryGuard] Sent warmup chunk ({len(warmup_query)} chars) to conv {conv_id[:8]}"
+                )
             except Exception as e:
                 print(f"[QueryGuard] Warmup chunk failed: {e}")
     else:
         query = build_query_from_messages(
-            msgs_as_objects, tools=tools_dict,
-            continuation=True
+            msgs_as_objects, tools=tools_dict, continuation=True
         )
 
     # ── 工具名（用于后续提取） ──
@@ -565,15 +708,29 @@ async def anthropic_messages(
     # 流式
     # ═══════════════════════════════════════════════════════════
     if stream:
+
         async def _wrap():
-            mimo_gen = stream_chat(client, query, False, model, multi_medias=multi_medias, conversation_id=conv_id)
-            async for event in _anthropic_stream_think_wrapper(
-                mimo_gen, model, msg_id, tool_names=tool_names,
+            mimo_gen = client.stream_api(
+                query, False, model, multi_medias=multi_medias, conversation_id=conv_id
+            )
+            async for event in _gate_anthropic_sse(
+                _anthropic_stream_think_wrapper(
+                    mimo_gen,
+                    model,
+                    msg_id,
+                    tool_names=tool_names,
+                )
             ):
                 yield event
 
         return StreamingResponse(
-            _wrap(),
+            _fp_after_stream(
+                _wrap(),
+                account.user_id,
+                conv_id,
+                msgs_as_objects,
+                bill_model=model,  # M1: anthropic 流式补计费(与非流式同一 model 键)
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",
@@ -586,13 +743,27 @@ async def anthropic_messages(
     # ═══════════════════════════════════════════════════════════
     try:
         content, think_content, usage, _ = await client.call_api(
-            query, False, model, multi_medias=multi_medias, conversation_id=conv_id,
+            query,
+            False,
+            model,
+            multi_medias=multi_medias,
+            conversation_id=conv_id,
         )
+
+        # 罐头错误 → 真错误码（在计费之前拦下）
+        _raise_if_error_content(content, model=model, account=account.user_id)
+
+        # 成功后写入会话指纹（原 anthropic 从未写入 → 续接腿一直是死的）
+        _update_session_fingerprint(account.user_id, conv_id, msgs_as_objects)
 
         # 保存用量
         if usage:
-            _add_usage(model, usage.get("promptTokens", 0), usage.get("completionTokens", 0))
-            _update_session_tokens(account.user_id, conv_id, usage.get("promptTokens", 0))
+            _add_usage(
+                model, usage.get("promptTokens", 0), usage.get("completionTokens", 0)
+            )
+            _update_session_tokens(
+                account.user_id, conv_id, usage.get("promptTokens", 0)
+            )
 
         # 清理模型输出
         content = _strip_tool_result_blocks(content)
@@ -623,11 +794,21 @@ async def anthropic_messages(
             "object": "chat.completion",
             "created": int(time.time()),
             "model": model,
-            "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if tool_calls else "stop"}],
+            "choices": [
+                {
+                    "index": 0,
+                    "message": message,
+                    "finish_reason": "tool_calls" if tool_calls else "stop",
+                }
+            ],
             "usage": {
                 "prompt_tokens": usage.get("promptTokens", 0) if usage else 0,
                 "completion_tokens": usage.get("completionTokens", 0) if usage else 0,
-                "total_tokens": (usage.get("promptTokens", 0) + usage.get("completionTokens", 0)) if usage else 0,
+                "total_tokens": (
+                    usage.get("promptTokens", 0) + usage.get("completionTokens", 0)
+                )
+                if usage
+                else 0,
             },
         }
 
@@ -639,13 +820,19 @@ async def anthropic_messages(
 
         return anthropic_result
 
+    except HTTPException:
+        # 罐头错误(429/413)原样冒泡
+        raise
     except MimoApiError as e:
         raise HTTPException(
             status_code=e.status_code,
-            detail=_anthropic_error_response(f"MiMo API: {e.response_body[:200]}", "api_error"),
+            detail=_anthropic_error_response(
+                f"MiMo API: {e.response_body[:200]}", "api_error"
+            ),
         )
     except Exception as e:
         import traceback
+
         traceback.print_exc()
         raise HTTPException(
             status_code=500,
@@ -655,37 +842,51 @@ async def anthropic_messages(
 
 # ─── /v1/messages/count_tokens ──────────────────────────────
 
-@router.post("/v1/messages/count_tokens")
+
+def _require_api_key(
+    authorization: Optional[str] = Header(None),
+    x_api_key: Optional[str] = Header(None, alias="x-api-key"),
+):
+    """端点级鉴权依赖：401 拒绝无 key 请求。"""
+    api_key = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
+    if not validate_api_key(api_key):
+        raise HTTPException(
+            status_code=401, detail={"error": {"message": "invalid api key"}}
+        )
+
+
+@router.post("/v1/messages/count_tokens", dependencies=[Depends(_require_api_key)])
 async def anthropic_count_tokens_ep(request: Request):
     """计算 Anthropic 格式消息的 token 数（本地估算）。"""
     body = await request.json()
     # 用 tiktoken 估算（需要 tiktoken 库）
     try:
         import tiktoken
+
         enc = tiktoken.get_encoding("cl100k_base")
         return _anthropic_count_tokens(body, enc)
     except ImportError:
-        # 无 tiktoken 时返回 0
-        return {"input_tokens": 0, "output_tokens": 0}
+        # 无 tiktoken：回退到与 routes.py 统一的 chars//4 估算
+        # （原实现返回 0，导致该端点不可用、与其他计数口径全不一致）
+        msgs = body.get("messages")
+        if msgs is None:
+            msgs = body.get("input", [])
+        total = len(json.dumps(msgs, ensure_ascii=False))
+        system = body.get("system")
+        if isinstance(system, str):
+            total += len(system)
+        elif system is not None:
+            total += len(json.dumps(system, ensure_ascii=False))
+        return {"input_tokens": max(1, total // 4), "output_tokens": 0}
 
 
 # ─── /v1/messages/{message_id} ──────────────────────────────
 
-@router.get("/v1/messages/{message_id}")
-async def anthropic_get_msg_ep(message_id: str):
-    """查询已存储的消息。"""
-    msg = _anthropic_get_message(message_id)
-    if msg is None:
-        raise HTTPException(
-            status_code=404,
-            detail=_anthropic_error_response(f"Message {message_id} not found", "not_found_error"),
-        )
-    return msg
-
 
 # ─── Batches ────────────────────────────────────────────────
 
-@router.post("/v1/messages/batches")
+
+@router.post("/v1/messages/batches", dependencies=[Depends(_require_api_key)])
 async def anthropic_create_batch_ep(request: Request):
     """创建批量任务。"""
     body = await request.json()
@@ -713,10 +914,15 @@ async def anthropic_create_batch_ep(request: Request):
                 message["reasoning_content"] = tc
             openai_resp = {
                 "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
-                "object": "chat.completion", "created": int(time.time()),
+                "object": "chat.completion",
+                "created": int(time.time()),
                 "model": model,
                 "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                },
             }
             ant = _anthropic_convert_response(openai_resp, model)
             return ant
@@ -724,58 +930,102 @@ async def anthropic_create_batch_ep(request: Request):
             return _anthropic_error_response(str(e)[:500], "api_error")
 
     import asyncio
+
     asyncio.create_task(_anthropic_process_batch_requests(batch["id"], _process_one))
     return batch
 
 
-@router.get("/v1/messages/batches")
-async def anthropic_list_batches_ep(status: str = None, limit: int = 20, after_id: str = None):
+@router.get("/v1/messages/batches", dependencies=[Depends(_require_api_key)])
+async def anthropic_list_batches_ep(
+    status: str = None, limit: int = 20, after_id: str = None
+):
     """批量任务列表。"""
     return _anthropic_list_batches(status, min(limit, 100), after_id)
 
 
-@router.get("/v1/messages/batches/{batch_id}")
+@router.get("/v1/messages/batches/{batch_id}", dependencies=[Depends(_require_api_key)])
 async def anthropic_get_batch_ep(batch_id: str):
     """批量任务详情。"""
     b = _anthropic_get_batch(batch_id)
     if b is None:
         raise HTTPException(
             status_code=404,
-            detail=_anthropic_error_response(f"Batch {batch_id} not found", "not_found_error"),
+            detail=_anthropic_error_response(
+                f"Batch {batch_id} not found", "not_found_error"
+            ),
         )
     return b
 
 
-@router.post("/v1/messages/batches/{batch_id}/cancel")
+@router.post(
+    "/v1/messages/batches/{batch_id}/cancel", dependencies=[Depends(_require_api_key)]
+)
 async def anthropic_cancel_batch_ep(batch_id: str):
     """取消批量任务。"""
     b = _anthropic_cancel_batch(batch_id)
     if b is None:
         raise HTTPException(
             status_code=404,
-            detail=_anthropic_error_response(f"Batch {batch_id} not found", "not_found_error"),
+            detail=_anthropic_error_response(
+                f"Batch {batch_id} not found", "not_found_error"
+            ),
         )
     return b
 
 
-@router.get("/v1/messages/batches/{batch_id}/results")
+@router.get(
+    "/v1/messages/batches/{batch_id}/results",
+    dependencies=[Depends(_require_api_key)],
+)
 async def anthropic_batch_results_ep(batch_id: str):
     """下载批量任务结果。"""
     results = _anthropic_get_batch_results(batch_id)
     if results is None:
         raise HTTPException(
             status_code=404,
-            detail=_anthropic_error_response(f"Results for batch {batch_id} not found", "not_found_error"),
+            detail=_anthropic_error_response(
+                f"Results for batch {batch_id} not found", "not_found_error"
+            ),
         )
     return StreamingResponse(
         iter([json.dumps(r, ensure_ascii=False) + "\n" for r in results]),
         media_type="application/jsonl",
-        headers={"Content-Disposition": f"attachment; filename={batch_id}_results.jsonl"},
+        headers={
+            "Content-Disposition": f"attachment; filename={batch_id}_results.jsonl"
+        },
     )
 
 
-@router.delete("/v1/messages/batches/{batch_id}")
+@router.delete(
+    "/v1/messages/batches/{batch_id}", dependencies=[Depends(_require_api_key)]
+)
 async def anthropic_delete_batch_ep(batch_id: str):
     """删除批量任务。"""
     _anthropic_delete_batch(batch_id)
     return {"id": batch_id, "type": "message_batch_deleted", "object": "message_batch"}
+
+
+# 注意：/v1/messages/{message_id} GET 必须声明在 batches 路由【之后】，
+# 否则 "batches" 被当作 message_id 抢先匹配 → 列表端点 404（路由顺序事故）。
+@router.get("/v1/messages/{message_id}")
+async def anthropic_get_msg_ep(
+    message_id: str,
+    authorization: Optional[str] = Header(None),
+    x_api_key: Optional[str] = Header(None, alias="x-api-key"),
+):
+    """查询已存储的消息（需鉴权：原实现完全无鉴权，存储面裸奔）。"""
+    api_key = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
+    if not validate_api_key(api_key):
+        raise HTTPException(
+            status_code=401,
+            detail={"error": {"message": "invalid api key"}},
+        )
+    msg = _anthropic_get_message(message_id)
+    if msg is None:
+        raise HTTPException(
+            status_code=404,
+            detail=_anthropic_error_response(
+                f"Message {message_id} not found", "not_found_error"
+            ),
+        )
+    return msg

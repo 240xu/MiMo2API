@@ -9,44 +9,32 @@ import json as _json
 import httpx
 from typing import Optional, List, Tuple, Dict, Any
 from .config import MimoAccount
+from .mimo_protocol import (
+    PATHS,
+    STUDIO_BASE,
+    MimoApiError,
+    build_cookies_from_account,
+    build_headers,
+    build_put_headers,
+    build_resource_parse_params,
+    build_upload_info_body,
+    md5_hex,
+    parse_curl_command,
+    parse_resource_parse,
+    parse_upload_info,
+)
 
 
 def parse_curl(curl_command: str) -> Optional[MimoAccount]:
-    """解析cURL命令提取Mimo账号凭证。"""
-    account = {
-        'service_token': '',
-        'user_id': '',
-        'xiaomichatbot_ph': ''
-    }
-
-    cookie_match = re.search(r"(?:-b|--cookie)\s+'([^']+)'", curl_command)
-    if not cookie_match:
-        cookie_match = re.search(r'(?:-b|--cookie)\s+"([^"]+)"', curl_command)
-    if not cookie_match:
-        cookie_match = re.search(r"-H\s+'[Cc]ookie:\s*([^']+)'", curl_command)
-    if not cookie_match:
-        cookie_match = re.search(r'-H\s+"[Cc]ookie:\s*([^"]+)"', curl_command)
-    if not cookie_match:
+    """解析 cURL / Cookie 提取 Mimo 账号凭证 (离线)。"""
+    fields = parse_curl_command(curl_command)
+    if not fields or not fields.get("service_token"):
         return None
-
-    cookies = cookie_match.group(1)
-
-    service_token_match = re.search(r'serviceToken="([^"]+)"', cookies)
-    if service_token_match:
-        account['service_token'] = service_token_match.group(1)
-
-    user_id_match = re.search(r'userId=(\d+)', cookies)
-    if user_id_match:
-        account['user_id'] = user_id_match.group(1)
-
-    ph_match = re.search(r'xiaomichatbot_ph="([^"]+)"', cookies)
-    if ph_match:
-        account['xiaomichatbot_ph'] = ph_match.group(1)
-
-    if not account['service_token']:
-        return None
-
-    return MimoAccount(**account)
+    return MimoAccount(
+        service_token=fields.get("service_token", ""),
+        user_id=fields.get("user_id", ""),
+        xiaomichatbot_ph=fields.get("xiaomichatbot_ph", ""),
+    )
 
 
 def extract_medias_from_messages(messages: list) -> Tuple[str, list, list, list]:
@@ -73,40 +61,55 @@ def extract_medias_from_messages(messages: list) -> Tuple[str, list, list, list]
                     text += item.get("text", "")
                 elif item.get("type") == "image_url":
                     img_url = item.get("image_url", {})
-                    url = img_url.get("url", "") if isinstance(img_url, dict) else str(img_url)
+                    url = (
+                        img_url.get("url", "")
+                        if isinstance(img_url, dict)
+                        else str(img_url)
+                    )
                     if url and url.startswith("data:"):
                         base64 = url.split(",", 1)[1] if "," in url else url
                         if base64 and base64 not in seen_base64:
-                            mime = url.split(";")[0].split(":")[1] if ";" in url else "image/jpeg"
-                            base64_medias.append({
-                                "base64": base64,
-                                "mimeType": mime,
-                                "type": "image"
-                            })
+                            mime = (
+                                url.split(";")[0].split(":")[1]
+                                if ";" in url
+                                else "image/jpeg"
+                            )
+                            base64_medias.append(
+                                {"base64": base64, "mimeType": mime, "type": "image"}
+                            )
                             seen_base64.add(base64)
                 elif item.get("type") == "file":
                     # 文本文件：收集 base64 用于 MiMo 上传（mediaType="file"）
                     file_obj = item.get("file", {})
                     if isinstance(file_obj, dict):
                         filename = file_obj.get("filename", "file.txt")
-                        file_data = file_obj.get("file_data", "") or file_obj.get("data", "")
+                        file_data = file_obj.get("file_data", "") or file_obj.get(
+                            "data", ""
+                        )
                         if file_data and file_data not in seen_base64:
-                            ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "txt"
-                            text_files.append({
-                                "base64": file_data,
-                                "filename": filename,
-                                "mimeType": "text/plain"
-                            })
+                            ext = (
+                                filename.rsplit(".", 1)[-1].lower()
+                                if "." in filename
+                                else "txt"
+                            )
+                            text_files.append(
+                                {
+                                    "base64": file_data,
+                                    "filename": filename,
+                                    "mimeType": "text/plain",
+                                }
+                            )
                             seen_base64.add(file_data)
         else:
             text = str(content) if content else ""
 
-        if hasattr(msg, 'tool_calls') and msg.tool_calls:
+        if hasattr(msg, "tool_calls") and msg.tool_calls:
             text = _serialize_tool_calls(msg.tool_calls)
 
         if msg.role == "tool":
-            tool_call_id = getattr(msg, 'tool_call_id', '') or ''
-            text = _format_tool_result(text, tool_call_id, getattr(msg, 'name', '') or '')
+            tool_call_id = getattr(msg, "tool_call_id", "") or ""
+            clean = re.sub(r"\[TOOL_RESULT\]\s*", "", text, flags=re.IGNORECASE)
+            text = f"[tool_result id={tool_call_id[:8]}] {clean}"
 
         processed_messages.append({"role": msg.role, "text": text})
 
@@ -115,48 +118,27 @@ def extract_medias_from_messages(messages: list) -> Tuple[str, list, list, list]
 
 
 def _serialize_tool_calls(tool_calls: list) -> str:
-    """工具调用序列化 — 输出模型原生的 antml invoke 方言（兼容 dict 和 pydantic model）。
-
-    历史里保留模型自己发的调用形态（v2.6 说 antml），
-    旧的 `TOOL_CALL: name(k=v)` 文本模型对不上号。
-    """
+    """统一定义工具调用序列化 — 兼容 dict 和 pydantic model。"""
     tc_lines = []
     for tc in tool_calls:
         fn = _safe_nested_get(tc, "function")
         if not fn:
             continue
-        fname = _safe_nested_get(fn, "name", default="") or ""
+        fname = _safe_nested_get(fn, "name", default="")
         args_str = _safe_nested_get(fn, "arguments", default="{}")
 
         try:
             args = _json.loads(args_str) if isinstance(args_str, str) else args_str
+            if isinstance(args, dict):
+                kv = ", ".join(f"{k}={v!r}" for k, v in args.items())
+            else:
+                kv = str(args)
         except Exception:
-            args = None
+            kv = str(args_str)
 
-        params = ""
-        if isinstance(args, dict):
-            for k, v in args.items():
-                if v is not None and not isinstance(v, (str, int, float, bool)):
-                    v = _json.dumps(v, ensure_ascii=False)
-                v = str(v).replace("]]>", "]]&gt;")
-                params += f'  <antml:parameter name="{k}"><![CDATA[{v}]]></antml:parameter>\n'
-
-        tc_lines.append(f'<antml:invoke name="{fname}">\n{params}</antml:invoke>')
+        tc_lines.append(f"TOOL_CALL: {fname}({kv})")
 
     return "\n".join(tc_lines)
-
-
-def _format_tool_result(content: str, tool_call_id: str = "", name: str = "") -> str:
-    """工具结果统一格式 — antml 方言的 <function_results> 块。
-
-    旧格式 `[tool_result id=xxx]` 模型不认识（实测思考链报"结果没传过来"后循环重调）；
-    function_results 与 v2.6 的 antml 调用方言同源。
-    """
-    clean = re.sub(r"\[TOOL_RESULT\]\s*", "", content or "", flags=re.IGNORECASE).strip()
-    clean = clean.replace("]]>", "]]&gt;")
-    id_attr = f' id="{tool_call_id}"' if tool_call_id else ""
-    name_attr = f' name="{name}"' if name else ""
-    return f"<function_results>\n<result{id_attr}{name_attr}><![CDATA[{clean}]]></result>\n</function_results>"
 
 
 def _safe_nested_get(obj, *keys, default=None):
@@ -171,232 +153,131 @@ def _safe_nested_get(obj, *keys, default=None):
     return obj
 
 
-async def upload_text_file_to_mimo(
-    base64_data: str,
+async def _upload_bytes_to_mimo(
+    binary_data: bytes,
     filename: str,
-    mime_type: str,
     account: MimoAccount,
-    model: str = "mimo-v2.5-pro"
+    model: str,
+    media_type: str,
+    default_token_usage: int = 0,
 ) -> Optional[Dict[str, Any]]:
-    """上传文本文件到小米Mimo服务器。
-
-    三步流程：genUploadInfo -> PUT 上传 -> resource/parse
-    返回 multiMedias 格式的 dict，可直接传给 MiMo chat API。
-    """
-    if "," in base64_data:
-        base64_data = base64_data.split(",", 1)[1]
-
-    import base64 as b64
-    binary_data = b64.b64decode(base64_data)
-
-    md5 = hashlib.md5(binary_data).hexdigest()
-
-    cookie = f"serviceToken={account.service_token}; userId={account.user_id}; xiaomichatbot_ph={account.xiaomichatbot_ph}"
-    headers = {
-        "Cookie": cookie,
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-        "Referer": "https://aistudio.xiaomimimo.com/",
-        "Origin": "https://aistudio.xiaomimimo.com"
-    }
-
-    async with httpx.AsyncClient(timeout=60) as client:
-        try:
-            ph = account.xiaomichatbot_ph
-            info_res = await client.post(
-                f"https://aistudio.xiaomimimo.com/open-apis/resource/genUploadInfo?xiaomichatbot_ph={ph}",
-                json={"fileName": filename, "fileContentMd5": md5},
-                headers=headers
-            )
-            info_data = info_res.json()
-            if info_data.get("code") != 0 or not info_data.get("data"):
-                print(f"[uploadTextFile] genUploadInfo failed: {info_data}")
-                return None
-
-            upload_url = info_data["data"]["uploadUrl"]
-            resource_url = info_data["data"]["resourceUrl"]
-            object_name = info_data["data"]["objectName"]
-
-            put_headers = {"Content-Type": "application/octet-stream"}
-            put_res = await client.put(upload_url, content=binary_data, headers=put_headers)
-            if put_res.status_code != 200:
-                print(f"[uploadTextFile] PUT failed: {put_res.status_code}")
-                return None
-
-            from urllib.parse import quote
-
-            parse_params = {
-                "fileUrl": resource_url,
-                "objectName": object_name,
-                "model": model,
-                "xiaomichatbot_ph": ph,
-            }
-
-            parse_res = None
-            for attempt in range(5):
-                try:
-                    resp = await client.post(
-                        "https://aistudio.xiaomimimo.com/open-apis/resource/parse",
-                        params=parse_params,
-                        json={},
-                        headers={
-                            "Content-Type": "application/json",
-                            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-                            "Referer": "https://aistudio.xiaomimimo.com/",
-                            "Origin": "https://aistudio.xiaomimimo.com"
-                        },
-                        cookies=cookies
-                    )
-                    data = resp.json()
-                    if data.get("code") == 0 and data.get("data", {}).get("id"):
-                        parse_res = data
-                        import asyncio
-                        await asyncio.sleep(3)
-                        break
-                except Exception:
-                    pass
-                import asyncio
-                await asyncio.sleep(2)
-
-            if not parse_res:
-                print("[uploadTextFile] Parse failed after retries")
-                return None
-
-            resource_id = parse_res["data"]["id"]
-            return {
-                "mediaType": "file",
-                "fileUrl": resource_url,
-                "compressedVideoUrl": "",
-                "audioTrackUrl": "",
-                "name": filename,
-                "size": len(binary_data),
-                "status": "completed",
-                "objectName": object_name,
-                "tokenUsage": parse_res["data"].get("tokenUsage", 0),
-                "url": resource_id
-            }
-
-        except Exception as e:
-            print(f"[uploadTextFile] Error: {e}")
-            return None
-
-
-async def upload_media_to_mimo(
-    base64_data: str,
-    mime_type: str,
-    account: MimoAccount,
-    model: str = "mimo-v2.5"
-) -> Optional[Dict[str, Any]]:
-    """上传媒体文件到小米Mimo服务器。
-
-    三步流程：genUploadInfo -> PUT 上传 -> resource/parse
-    """
-    if "," in base64_data:
-        base64_data = base64_data.split(",", 1)[1]
-
-    import base64 as b64
-    binary_data = b64.b64decode(base64_data)
-
-    md5 = hashlib.md5(binary_data).hexdigest()
-    import uuid
-    ext = mime_type.split("/")[-1] if "/" in mime_type else "jpg"
-    if ext == "jpeg":
-        ext = "jpg"
-    file_name = f"{uuid.uuid4().hex}.{ext}"
+    """genUploadInfo -> PUT -> resource/parse 三步上传 (协议层构建/解析)。"""
+    import asyncio
 
     ph = account.xiaomichatbot_ph
-    cookies = {"serviceToken": account.service_token, "userId": account.user_id, "xiaomichatbot_ph": ph}
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-        "Referer": "https://aistudio.xiaomimimo.com/",
-        "Origin": "https://aistudio.xiaomimimo.com"
-    }
-
-    async with httpx.AsyncClient(timeout=30) as client:
+    cookies = build_cookies_from_account(account)
+    headers = build_headers()
+    md5 = md5_hex(binary_data)
+    async with httpx.AsyncClient(timeout=60) as client:
         try:
             info_res = await client.post(
-                "https://aistudio.xiaomimimo.com/open-apis/resource/genUploadInfo",
-                params={"xiaomichatbot_ph": ph},
-                json={"fileName": file_name},
+                STUDIO_BASE + PATHS["resource_upload_info"],
+                params={"mimo-mi-st_ph": ph},
+                json=build_upload_info_body(filename, md5),
                 headers=headers,
-                cookies=cookies
+                cookies=cookies,
             )
-            info_data = info_res.json()
-            if info_data.get("code") != 0 or not info_data.get("data"):
-                print(f"[uploadMedia] genUploadInfo failed: {info_data}")
-                return None
-
-            upload_url = info_data["data"]["uploadUrl"]
-            resource_url = info_data["data"]["resourceUrl"]
-            object_name = info_data["data"]["objectName"]
-
-            put_headers = {"Content-Type": "application/octet-stream"}
-            put_res = await client.put(upload_url, content=binary_data, headers=put_headers)
+            info_data = parse_upload_info(info_res.text)
+            upload_url = info_data["uploadUrl"]
+            resource_url = info_data["resourceUrl"]
+            object_name = info_data["objectName"]
+            put_res = await client.put(
+                upload_url, content=binary_data, headers=build_put_headers(md5)
+            )
             if put_res.status_code != 200:
-                print(f"[uploadMedia] PUT failed: {put_res.status_code}")
+                print(f"[upload] PUT failed: {put_res.status_code}")
                 return None
-
-            from urllib.parse import quote
-
-            parse_params = {
-                "fileUrl": resource_url,
-                "objectName": object_name,
-                "model": model,
-                "xiaomichatbot_ph": ph,
-            }
-
-            parse_res = None
+            parse_params = build_resource_parse_params(resource_url, object_name, model, ph)
+            parse_data = None
             for attempt in range(5):
                 try:
                     resp = await client.post(
-                        "https://aistudio.xiaomimimo.com/open-apis/resource/parse",
+                        STUDIO_BASE + PATHS["resource_parse"],
                         params=parse_params,
                         json={},
-                        headers={
-                            "Content-Type": "application/json",
-                            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-                            "Referer": "https://aistudio.xiaomimimo.com/",
-                            "Origin": "https://aistudio.xiaomimimo.com"
-                        },
-                        cookies=cookies
+                        headers=headers,
+                        cookies=cookies,
                     )
-                    data = resp.json()
-                    if data.get("code") == 0 and data.get("data", {}).get("id"):
-                        parse_res = data
-                        import asyncio
+                    parse_data = parse_resource_parse(resp.text)
+                    if parse_data:
                         await asyncio.sleep(3)
                         break
                 except Exception:
                     pass
-                import asyncio
                 await asyncio.sleep(2)
-
-            if not parse_res:
-                print("[uploadMedia] Parse failed after retries")
+            if not parse_data:
+                print(f"[upload] Parse failed after retries")
                 return None
-
-            resource_id = parse_res["data"]["id"]
-            is_video = mime_type.startswith("video/")
-            is_audio = mime_type.startswith("audio/")
-            media_type = "video" if is_video else ("audio" if is_audio else "image")
-
+            is_audio = media_type == "audio"
             return {
                 "mediaType": media_type,
                 "fileUrl": resource_url,
                 "compressedVideoUrl": "",
                 "audioTrackUrl": resource_url if is_audio else "",
-                "name": file_name,
+                "name": filename,
                 "size": len(binary_data),
                 "status": "completed",
                 "objectName": object_name,
-                "tokenUsage": parse_res["data"].get("tokenUsage", 106),
-                "url": resource_id
+                "tokenUsage": parse_data.get("tokenUsage", default_token_usage),
+                "url": parse_data["id"],
             }
-
-        except Exception as e:
-            print(f"[uploadMedia] Error: {e}")
+        except MimoApiError as e:
+            print(f"[upload] protocol error: {e}")
             return None
+        except Exception as e:
+            print(f"[upload] Error: {e}")
+            return None
+
+
+async def upload_text_file_to_mimo(
+    base64_data: str,
+    filename: str,
+    mime_type: str,
+    account: MimoAccount,
+    model: str = "mimo-v2.5-pro",
+) -> Optional[Dict[str, Any]]:
+    """三步上传文本文件, 返回 multiMedias 格式 dict。"""
+    import base64 as b64
+
+    if "," in base64_data:
+        base64_data = base64_data.split(",", 1)[1]
+    try:
+        binary_data = b64.b64decode(base64_data)
+    except Exception as e:
+        print(f"[uploadTextFile] base64 decode error: {e}")
+        return None
+    return await _upload_bytes_to_mimo(
+        binary_data, filename, account, model, "file", default_token_usage=0
+    )
+
+
+async def upload_media_to_mimo(
+    base64_data: str, mime_type: str, account: MimoAccount, model: str = "mimo-v2.5"
+) -> Optional[Dict[str, Any]]:
+    """三步上传媒体文件, 返回 multiMedias 格式 dict。"""
+    import base64 as b64
+    import uuid
+
+    if "," in base64_data:
+        base64_data = base64_data.split(",", 1)[1]
+    try:
+        binary_data = b64.b64decode(base64_data)
+    except Exception as e:
+        print(f"[uploadMedia] base64 decode error: {e}")
+        return None
+    ext = mime_type.split("/")[-1] if "/" in mime_type else "jpg"
+    if ext == "jpeg":
+        ext = "jpg"
+    file_name = f"{uuid.uuid4().hex}.{ext}"
+    if mime_type.startswith("video/"):
+        media_type = "video"
+    elif mime_type.startswith("audio/"):
+        media_type = "audio"
+    else:
+        media_type = "image"
+    return await _upload_bytes_to_mimo(
+        binary_data, file_name, account, model, media_type, default_token_usage=106
+    )
 
 
 def build_query_from_messages(
@@ -435,27 +316,29 @@ def build_query_from_messages(
                     if isinstance(item, dict) and item.get("type") == "text":
                         text_parts.append(item.get("text", ""))
                 content = " ".join(text_parts)
-            system_text = str(content).strip()
+            part = str(content).strip()
+            if part:
+                system_text = (system_text + "\n\n" + part) if system_text else part
             continue
 
         non_system_msgs.append(msg)
 
-    # continuation 模式：默认只取最后一条 user 消息
-    # （MiMo 服务端通过 conversationId 已有上下文）
-    # 尾部带工具回传时只发 tool 结果：模型自己记得刚发的调用，
-    # 重发 user 问题会被当成"用户重复提问"→ 拿不到结果就循环重调工具（RikkaHub 实测）
+    # continuation 模式：只取最后一条 user 消息
     if continuation and non_system_msgs:
-        tool_tail = [m for m in non_system_msgs if getattr(m, 'role', '') == 'tool']
-        if tool_tail:
-            non_system_msgs = tool_tail
-        else:
-            last_user = None
+        # 含工具链的续接不可行：上游 conv 里没有我方 tool 轮次的可重建保证，
+        # 只发最后一句会丢掉 tool 结果（工具客户端死循环）→ 退全量发送
+        has_tool_turn = any(
+            getattr(m, "role", "") == "tool" or getattr(m, "tool_calls", None)
+            for m in non_system_msgs
+        )
+        last_user = None
+        if not has_tool_turn:
             for msg in reversed(non_system_msgs):
                 if msg.role == "user":
                     last_user = msg
                     break
-            if last_user:
-                non_system_msgs = [last_user]
+        if last_user:
+            non_system_msgs = [last_user]
 
     for msg in non_system_msgs:
         role = msg.role
@@ -468,12 +351,14 @@ def build_query_from_messages(
                     text_parts.append(item.get("text", ""))
             content = " ".join(text_parts)
 
-        if hasattr(msg, 'tool_calls') and msg.tool_calls:
+        if hasattr(msg, "tool_calls") and msg.tool_calls:
             content = _serialize_tool_calls(msg.tool_calls)
 
         if role == "tool":
-            tool_call_id = getattr(msg, 'tool_call_id', '') or ''
-            content = _format_tool_result(content, tool_call_id, getattr(msg, 'name', '') or '')
+            tool_call_id = getattr(msg, "tool_call_id", "") or ""
+            clean = re.sub(r"\[TOOL_RESULT\]\s*", "", content, flags=re.IGNORECASE)
+            clean = clean.strip()
+            content = f"[tool_result id={tool_call_id[:8]}] {clean}"
 
         query_parts.append(f"{role}: {content}")
 
@@ -548,22 +433,34 @@ def build_chunked_queries(
         if msg.role == "system":
             content = msg.content or ""
             if isinstance(content, list):
-                text_parts = [item.get("text", "") for item in content if isinstance(item, dict) and item.get("type") == "text"]
+                text_parts = [
+                    item.get("text", "")
+                    for item in content
+                    if isinstance(item, dict) and item.get("type") == "text"
+                ]
                 content = " ".join(text_parts)
-            system_text = str(content).strip()
+            part = str(content).strip()
+            if part:
+                system_text = (system_text + "\n\n" + part) if system_text else part
         else:
             non_system_msgs.append(msg)
 
     if tools:
         tool_prompt = build_tool_prompt(tools, passthrough=passthrough)
         if tool_prompt:
-            system_text = (system_text + "\n\n" + tool_prompt).strip() if system_text else tool_prompt
+            system_text = (
+                (system_text + "\n\n" + tool_prompt).strip()
+                if system_text
+                else tool_prompt
+            )
 
     system_prefix = f"system: {system_text}\n" if system_text else ""
     sys_len = len(system_prefix)
 
     # 先试整体构建（不做截断，让 build_chunked_queries 自己拆分）
-    full_query = build_query_from_messages(messages, tools=tools, passthrough=passthrough, no_truncate=True)
+    full_query = build_query_from_messages(
+        messages, tools=tools, passthrough=passthrough, no_truncate=True
+    )
     if len(full_query) <= MAX_QUERY_CHARS:
         return [full_query]
 
@@ -572,13 +469,27 @@ def build_chunked_queries(
     for msg in non_system_msgs:
         content = msg.content or ""
         if isinstance(content, list):
-            text_parts = [item.get("text", "") for item in content if isinstance(item, dict) and item.get("type") == "text"]
+            text_parts = [
+                item.get("text", "")
+                for item in content
+                if isinstance(item, dict) and item.get("type") == "text"
+            ]
             content = " ".join(text_parts)
-        if hasattr(msg, 'tool_calls') and msg.tool_calls:
+        if hasattr(msg, "tool_calls") and msg.tool_calls:
             content = _serialize_tool_calls(msg.tool_calls)
         if msg.role == "tool":
-            tool_call_id = getattr(msg, 'tool_call_id', '') or ''
-            content = _format_tool_result(content, tool_call_id, getattr(msg, 'name', '') or '')
+            tool_call_id = getattr(msg, "tool_call_id", "") or ""
+            clean = (
+                __import__("re")
+                .sub(
+                    r"\[TOOL_RESULT\]\s*",
+                    "",
+                    content,
+                    flags=__import__("re").IGNORECASE,
+                )
+                .strip()
+            )
+            content = f"[tool_result id={tool_call_id[:8]}] {clean}"
         msg_strs.append(f"{msg.role}: {content}")
 
     # 按消息边界拆分 — system prompt 只在第一个 chunk 注入
@@ -602,12 +513,12 @@ def build_chunked_queries(
                 current_len = 0
             # 拆分这条超长消息
             role_prefix = ms.split(": ", 1)[0] + ": " if ": " in ms else ""
-            body = ms[len(role_prefix):]
+            body = ms[len(role_prefix) :]
             suffix = "\n\n（内容未完，请不要回复，等待后续内容）"
             chunk_budget = chunk_available - len(role_prefix) - len(suffix) - 1
             pos = 0
             while pos < len(body):
-                segment = body[pos:pos + chunk_budget]
+                segment = body[pos : pos + chunk_budget]
                 if pos + chunk_budget < len(body):
                     # 非最后一段，加提示让模型不要回复
                     prefix = system_prefix if first_chunk else ""
@@ -634,5 +545,7 @@ def build_chunked_queries(
         chunks.append(prefix + "\n".join(current_parts))
 
     final = [c for c in chunks if c.strip()]
-    print(f"[QueryGuard] Query split into {len(final)} chunks: {[len(c) for c in final]} chars")
+    print(
+        f"[QueryGuard] Query split into {len(final)} chunks: {[len(c) for c in final]} chars"
+    )
     return final

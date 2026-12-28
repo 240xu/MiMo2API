@@ -1,0 +1,65 @@
+{
+ "models": [
+  "mimo-v2.6-pro-ultraspeed-studio",
+  "mimo-v2.5-pro-ultraspeed",
+  "mimo-v2.6-pro",
+  "mimo-v2.6-flash",
+  "mimo-v2.6-pro/c",
+  "mimo-v2.5-tts-vd",
+  "mimo-v2.5-tts-vc",
+  "mimo-v2.5-tts",
+  "mimo-v2.5-tts-voicedesign",
+  "mimo-v2.5-tts-voiceclone",
+  "mimo-v2.5-asr"
+ ],
+ "meta": {
+  "mimo-v2.6-pro-ultraspeed-studio": {
+   "owned_by": "chat",
+   "kind": "chat"
+  },
+  "mimo-v2.5-pro-ultraspeed": {
+   "owned_by": "chat",
+   "kind": "chat"
+  },
+  "mimo-v2.6-pro": {
+   "owned_by": "chat",
+   "kind": "chat"
+  },
+  "mimo-v2.6-flash": {
+   "owned_by": "chat",
+   "kind": "chat"
+  },
+  "mimo-v2.6-pro/c": {
+   "owned_by": "chat",
+   "kind": "chat"
+  },
+  "mimo-v2.5-tts-vd": {
+   "owned_by": "tts",
+   "kind": "tts"
+  },
+  "mimo-v2.5-tts-vc": {
+   "owned_by": "tts",
+   "kind": "tts"
+  },
+  "mimo-v2.5-tts": {
+   "owned_by": "tts",
+   "kind": "tts"
+  },
+  "mimo-v2.5-tts-voicedesign": {
+   "owned_by": "tts",
+   "kind": "tts"
+  },
+  "mimo-v2.5-tts-voiceclone": {
+   "owned_by": "tts",
+   "kind": "tts"
+  },
+  "mimo-v2.5-asr": {
+   "owned_by": "asr",
+   "kind": "asr"
+  }
+ },
+ "sources": [
+  "tests/fixtures/bot_config.json",
+  "tests/fixtures/fastchat_config.json"
+ ]
+}

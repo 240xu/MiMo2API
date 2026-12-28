@@ -16,7 +16,7 @@ from app.batch import init_batch_storage as init_anthropic_batches
 app = FastAPI(
     title="Mimo2API",
     description="将小米 Mimo AI 转换为 OpenAI + Anthropic 兼容 API（Chat / Responses / Anthropic Messages）",
-    version="2.6.11"
+    version="2.6.6.4"
 )
 
 # 添加CORS中间件
@@ -35,10 +35,10 @@ async def startup_discover_models():
     _mimo_init_batch_storage(_anthropic_os.path.join(_anthropic_os.path.dirname(_anthropic_os.path.abspath(__file__)), ".anthropic_batches"))
     """服务启动时预探测模型，避免首次请求返回3个硬编码模型"""
     try:
-        await _do_discover()
-        print("✅ 模型预探测完成")
+        models = await _do_discover()
+        print(f"✅ 模型目录已加载（离线优先，{len(models)} 个）")
     except Exception as e:
-        print(f"⚠️ 模型预探测失败（不影响服务）: {e}")
+        print(f"⚠️ 模型目录加载失败（不影响服务）: {e}")
 
     # 后台清理过期会话（避免风控）
     print("[启动] 后台清理过期会话...")
